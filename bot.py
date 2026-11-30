@@ -1,10 +1,9 @@
-"""ROE light bot v2.4: private visual schedules. Credentials come from environment."""
+"""ROE light bot v2.5: text schedules. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
 import hashlib
 import hmac
-import io
 import json
 import logging
 import os
@@ -21,10 +20,9 @@ from zoneinfo import ZoneInfo
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter, TelegramServerError, TelegramMigrateToChat
-from aiogram.types import Message, CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, BufferedInputFile, BotCommand, BotCommandScopeAllGroupChats, InputMediaPhoto
+from aiogram.types import Message, CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeAllGroupChats, MessageEntity
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
 
 load_dotenv()
 TZ = ZoneInfo("Europe/Kyiv")
@@ -55,8 +53,8 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='user_preferences'"):
-            self.backup()  # Preserve the existing database before adding visual preferences.
+        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('text_release_v25'):
+            self.backup()  # Preserve the current subscribers before the text release.
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS users(chat_id INTEGER PRIMARY KEY,created INTEGER NOT NULL,
@@ -81,9 +79,6 @@ class Store:
         CREATE TABLE IF NOT EXISTS growth_days(day TEXT PRIMARY KEY,start_total INTEGER NOT NULL,start_active INTEGER NOT NULL,end_total INTEGER NOT NULL,end_active INTEGER NOT NULL,partial INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS growth_events(day TEXT NOT NULL,person TEXT NOT NULL,kind TEXT NOT NULL,PRIMARY KEY(day,person,kind));
         CREATE TABLE IF NOT EXISTS growth_activated(person TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS user_preferences(chat_id INTEGER PRIMARY KEY REFERENCES users(chat_id) ON DELETE CASCADE,
-          media TEXT NOT NULL DEFAULT 'photo');
-        CREATE TABLE IF NOT EXISTS chart_cache(key TEXT PRIMARY KEY,file_id TEXT NOT NULL,created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS group_subscriptions(chat_id INTEGER PRIMARY KEY,sq TEXT NOT NULL,
           notices TEXT NOT NULL DEFAULT '[10]',enabled INTEGER NOT NULL DEFAULT 1,
           updates INTEGER NOT NULL DEFAULT 1,off_alert INTEGER NOT NULL DEFAULT 0,
@@ -95,6 +90,7 @@ class Store:
             # Public Telegram names are not needed for notifications.
             self.run("UPDATE users SET name='' WHERE name<>''")
             self.init_growth()
+            if not self.get_meta('text_release_v25'): self.set_meta('text_release_v25','1')
         except Exception:
             self.conn.close()
             raise
@@ -190,12 +186,6 @@ class Store:
         self.run("INSERT INTO users(chat_id,created) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET blocked=0,name=''", (cid, now_ts()))
         return self.one("SELECT * FROM users WHERE chat_id=?", (cid,))
     def places(self, cid): return self.all("SELECT * FROM places WHERE chat_id=? ORDER BY id", (cid,))
-    def media(self,cid):
-        row=self.one("SELECT media FROM user_preferences WHERE chat_id=?",(cid,))
-        return row["media"] if row else "photo"
-    def set_media(self,cid,value):
-        if value not in ("photo","text"): raise ValueError("Invalid media preference")
-        self.run("INSERT INTO user_preferences VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET media=excluded.media",(cid,value))
     def place(self, cid, pid=None):
         if pid is None:
             u = self.one("SELECT selected FROM users WHERE chat_id=?", (cid,))
@@ -317,7 +307,6 @@ db = None
 bot = None
 dp = Dispatcher()
 fetch_lock, delivery_lock = asyncio.Lock(), asyncio.Lock()
-chart_lock = asyncio.Lock()
 last_delivery, chat_delivery = 0.0, {}
 ui_locks = {}
 growth_locks = {}
@@ -345,6 +334,8 @@ def with_home(markup=None):
     return markup
 async def api_call(method, cid, **kwargs):
     global last_delivery
+    if method in ('send_message','edit_message_text') and 'text' in kwargs and 'entities' not in kwargs:
+        kwargs['entities']=time_entities(kwargs['text'])
     async with delivery_lock:
         spacing=3.1 if cid<0 else 1.05
         delay = max(0, .10-(time.monotonic()-last_delivery), spacing-(time.monotonic()-chat_delivery.get(cid,-100)))
@@ -415,35 +406,34 @@ def event_label(event,now=None):
 
 def status_text(cid):
     p=db.place(cid)
-    if not p:
-        return "👋 Додайте адресу в «Налаштування → Мої адреси». Потрібні лише назва та підчерга."
-    payload,fetched=db.schedule(p["sq"])
+    if not p: return '👋 Додайте підчергу в «Налаштування → Мої адреси». Потрібні лише зручний підпис і підчерга.'
+    payload,fetched=db.schedule(p['sq'])
     now=local_time()
-    day=now.strftime("%d.%m.%Y")
-    lines=[f"🏠 {p['name']} · {p['sq']}"]
+    day=now.strftime('%d.%m.%Y')
+    blocks=[f"🏠 {p['name']} · {p['sq']}"]
     if not fetched or now_ts()-fetched>STALE_SECONDS:
-        lines.append("⚪ Графік поки недоступний")
+        blocks[0]+='\n⚪ Графік поки недоступний'
     else:
         off=any(a<=now<b for a,b in intervals_for(payload))
-        if day not in payload["days"] and not off: lines.append("⚪ Графік на сьогодні поки очікується")
-        else: lines.append("🔴 За графіком зараз відключення" if off else "🟢 За графіком зараз має бути світло")
+        if day not in payload['days'] and not off: blocks[0]+='\n⚪ Графік на сьогодні поки очікується'
+        else: blocks[0]+='\n'+('🔴 Зараз за графіком відключення' if off else '🟢 Зараз за графіком має бути світло')
         event,kind=next_event(payload,now)
         if event:
             remaining=duration_text(event.timestamp()-now.timestamp())
-            if kind=="on":
-                lines.append(f"🟢 Очікуване відновлення {event_label(event,now)} — через {remaining}")
+            clock=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
+            if kind=='on': blocks.append(f'Очікуване відновлення: {clock}\nЗалишилося {remaining}')
             else:
                 end=next(b for a,b in intervals_for(payload) if a==event)
-                lines.append(f"🔴 Наступне відключення {event_label(event,now)} — через {remaining}")
-                lines.append(f"⏳ Завершення {event_label(end,now)}, тривалість {duration_text(end.timestamp()-event.timestamp())}")
-        elif day in payload["days"]:
-            lines.append("Наступних відключень у доступному графіку немає")
+                finish=f'{end:%H:%M}' if end.date()==event.date() else event_label(end,now)
+                start=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
+                blocks.append(f'🔴 Наступне відключення: {start}–{finish}\nЧерез {remaining} · тривалість {duration_text(end.timestamp()-event.timestamp())}')
+        elif day in payload['days']: blocks.append('Наступних відключень у доступному графіку немає')
     marker=source_update()
-    if marker: lines.extend(["",marker])
-    user=db.one("SELECT subscribed FROM users WHERE chat_id=?",(cid,))
-    if not user["subscribed"] or not p["enabled"]:
-        lines.append("🔕 Сповіщення вимкнені")
-    return "\n".join(lines)
+    if marker: blocks.append(marker)
+    user=db.one('SELECT subscribed FROM users WHERE chat_id=?',(cid,))
+    if not user['subscribed'] or not p['enabled']: blocks.append('🔕 Сповіщення вимкнені')
+    return '\n\n'.join(blocks)
+
 def graph_keyboard(offset=0,cid=None):
     rows=[[("✓ Сьогодні" if offset==0 else "Сьогодні","day:0"),("✓ Завтра" if offset==1 else "Завтра","day:1")]]
     if cid is not None and len(db.places(cid))>1:
@@ -459,175 +449,70 @@ def graph_days(payload,previous=None):
     return sorted((d for d in dates if today<=datetime.strptime(d,"%d.%m.%Y").date()<=today+timedelta(days=1)),key=lambda d:datetime.strptime(d,"%d.%m.%Y"))
 
 def day_lines(payload,day):
-    title="сьогодні" if day==local_time().strftime("%d.%m.%Y") else "завтра" if day==(local_time()+timedelta(days=1)).strftime("%d.%m.%Y") else ""
-    lines=[f"📅 {day}"+(f" · {title}" if title else "")]
-    if day not in payload["days"]:
-        return lines+["⚪ Графік поки очікується"]
-    values=payload["days"][day]
-    lines.extend(f"🔴 {a}–{b}" for a,b in values)
-    if not values: lines.append("🟢 Відключень за графіком не заплановано")
-    start,finish=clock_dt(day,"00:00"),clock_dt(day,"24:00")
+    value=datetime.strptime(day,'%d.%m.%Y').date()
+    months=('січня','лютого','березня','квітня','травня','червня','липня','серпня','вересня','жовтня','листопада','грудня')
+    label=f'{value.day} {months[value.month-1]}'
+    today=local_time().date()
+    if value==today: label='Сьогодні, '+label
+    elif value==today+timedelta(days=1): label='Завтра, '+label
+    else: label+=f' {value.year}'
+    lines=[label]
+    if day not in payload['days']: return lines+['⚪ Графік поки очікується']
+    values=payload['days'][day]
+    lines.extend(f'🔴 {a}–{b}' for a,b in values)
+    if not values: return lines+['Відключень за графіком не заплановано.']
+    start,finish=clock_dt(day,'00:00'),clock_dt(day,'24:00')
     total=sum(max(0,min(b,finish).timestamp()-max(a,start).timestamp()) for a,b in intervals_for(payload))
-    lines.append(f"Загалом за графіком: {duration_text(total)} без світла")
+    lines.append(f'Разом: {duration_text(total)} без світла за графіком')
     return lines
 
+
 def day_text(p,offset=0):
-    day=(local_time()+timedelta(days=offset)).strftime("%d.%m.%Y")
-    payload,fetched=db.schedule(p["sq"])
-    lines=[f"🏠 {p['name']} · {p['sq']}",""]
-    if not fetched or now_ts()-fetched>STALE_SECONDS:
-        lines.append("⚪ Графік поки недоступний")
-    else:
-        lines.extend(day_lines(payload,day))
+    day=(local_time()+timedelta(days=offset)).strftime('%d.%m.%Y')
+    payload,fetched=db.schedule(p['sq'])
+    blocks=[f"🏠 {p['name']} · {p['sq']}"]
+    if not fetched or now_ts()-fetched>STALE_SECONDS: blocks.append('⚪ Графік поки недоступний')
+    else: blocks.append('\n'.join(day_lines(payload,day)))
     marker=source_update()
-    if marker: lines.extend(["",marker])
-    return "\n".join(lines)
+    if marker: blocks.append(marker)
+    return '\n\n'.join(blocks)
+
 
 def full_graph(p,payload,marker,new_day=False,previous=None):
     today=local_time().date()
-    dates=set(payload["days"])|set(payload["pending"])|set((previous or {}).get("days",{}))
-    days=sorted((d for d in dates if datetime.strptime(d,"%d.%m.%Y").date()>=today),
-                key=lambda d:datetime.strptime(d,"%d.%m.%Y"))
-    today_key=today.strftime("%d.%m.%Y")
-    if today_key not in days: days.insert(0,today_key)
-    heading="📅 Графік на новий день" if new_day else "🔄 Оновився графік"
-    lines=[f"{heading} · {p['name']} · {p['sq']}"]
-    for day in days:
-        lines.extend([""]+day_lines(payload,day))
-    if marker: lines.extend(["",source_update(marker)])
-    return "\n".join(lines)[:3900]
+    dates=set(payload['days'])|set(payload['pending'])|set((previous or {}).get('days',{}))
+    dates.add(today.strftime('%d.%m.%Y'))
+    days=sorted((d for d in dates if datetime.strptime(d,'%d.%m.%Y').date()>=today),key=lambda d:datetime.strptime(d,'%d.%m.%Y'))
+    has_hours=any(payload['days'].get(d) for d in days)
+    known=any(d in payload['days'] for d in days)
+    if new_day: heading='📅 Графік на сьогодні'
+    elif not known: heading='⚪ Графік очікується'
+    elif not has_hours: heading='🟢 Оновився графік'
+    elif previous is not None and not remaining_intervals(previous): heading='📅 З’явився графік'
+    else: heading='🔄 Оновився графік'
+    blocks=[f"{heading} · {p['name']} · {p['sq']}"]
+    blocks.extend('\n'.join(day_lines(payload,d)) for d in days)
+    if not known: blocks.append('Години відключень на сайті поки не вказані.\nПовідомлю, коли з’явиться графік.')
+    if marker: blocks.append(source_update(marker))
+    return '\n\n'.join(blocks)[:3900]
+
 
 def schedule_changed(old,new):
-    today=local_time().date()
-    # Only validated source snapshots reach this comparison. Missing and waiting
-    # both mean unknown, never an assertion that outages have been cancelled.
-    for day in set(old["days"])|set(new["days"]):
-        if datetime.strptime(day,"%d.%m.%Y").date()<today: continue
-        before=sorted(set(map(tuple,old["days"][day]))) if day in old["days"] else None
-        after=sorted(set(map(tuple,new["days"][day]))) if day in new["days"] else None
-        if before!=after:
-            return True
+    now=local_time()
+    if remaining_intervals(old,now)!=remaining_intervals(new,now): return True
+    # Explicitly published "no outages" and missing data have different meanings.
+    for day in set(old['days'])|set(new['days']):
+        if datetime.strptime(day,'%d.%m.%Y').date()<now.date(): continue
+        before_empty=day in old['days'] and not old['days'][day]
+        after_empty=day in new['days'] and not new['days'][day]
+        if (before_empty and day not in new['days']) or (after_empty and day not in old['days']): return True
     return False
-def chart_intervals(payload,day):
-    start,end=clock_dt(day,"00:00"),clock_dt(day,"24:00")
-    return [(max(a,start),min(b,end)) for a,b in intervals_for(payload) if a<end and b>start]
 
-def hour_coverage(payload,day,hour):
-    start=clock_dt(day,f"{hour:02d}:00")
-    end=start+timedelta(hours=1)
-    seconds=end.timestamp()-start.timestamp()
-    return [((max(a,start).timestamp()-start.timestamp())/seconds,(min(b,end).timestamp()-start.timestamp())/seconds)
-            for a,b in chart_intervals(payload,day) if a<end and b>start]
 
-def render_chart(p,payload,fetched,offset=0,marker="",days=None):
-    # No SQLite, Telegram, personal labels or live countdowns in this worker.
-    days=list(days or [(local_time()+timedelta(days=offset)).strftime("%d.%m.%Y")])[:2]
-    fresh=bool(fetched and now_ts()-fetched<=STALE_SECONDS)
-    compact=len(days)>1
-    fonts={n:ImageFont.truetype(str(Path(__file__).with_name("DejaVuSans.ttf")),n) for n in (23,26,28,30,32,36,42,48)}
-    plans=[]
-    for day in days:
-        known=fresh and day in payload["days"]
-        intervals=chart_intervals(payload,day) if known else []
-        labels=[]
-        for a,b in intervals:
-            end="24:00" if b==clock_dt(day,"24:00") else b.strftime("%H:%M")
-            labels.append(f"{a:%H:%M}–{end}")
-        lines=["   ".join(labels[i:i+2]) for i in range(0,len(labels),2)] or ["Відключень не заплановано" if known else "Графік очікується" if fresh else "Графік недоступний"]
-        height=(320 if compact else 512)+len(lines)*54 if known else 82+len(lines)*54
-        plans.append((day,known,intervals,lines,height))
-    width,height=900,126+sum(plan[4] for plan in plans)+112
-    if height>2400: raise ValueError("Dense schedule uses text to keep image memory bounded")
-    image=Image.new("RGB",(width,height),"#102232")
-    try:
-        draw=ImageDraw.Draw(image)
-        ink,muted,green,coral="#f0f5fa","#a6bacb","#74c7a7","#f39b86"
-        draw.text((44,25),BOT_NAME[:40],font=fonts[28],fill=ink)
-        draw.text((44,69),f"Підчерга {p['sq']}",font=fonts[30],fill=muted)
-        y=126
-        for day,known,intervals,lines,block_height in plans:
-            draw.text((44,y),day,font=fonts[36],fill=ink)
-            y+=58
-            for line in lines:
-                size=42 if len(line)<30 else 32
-                draw.text((44,y),line,font=fonts[size],fill=coral if intervals else ink)
-                y+=54
-            if known:
-                total=sum(b.timestamp()-a.timestamp() for a,b in intervals)
-                draw.text((44,y),f"Без світла за графіком: {duration_text(total)}",font=fonts[26],fill=muted)
-                y+=44
-                columns=12 if compact else 6
-                gap=10
-                cell_w=(812-gap*(columns-1))/columns
-                cell_h=70 if compact else 78
-                for hour in range(24):
-                    x=44+(hour%columns)*(cell_w+gap)
-                    cy=y+(hour//columns)*(cell_h+10)
-                    coverage=hour_coverage(payload,day,hour)
-                    draw.rounded_rectangle((x,cy,x+cell_w,cy+cell_h),radius=8,fill="#243c4a")
-                    for a,b in coverage:
-                        draw.rounded_rectangle((x+cell_w*a,cy,x+cell_w*b,cy+cell_h),radius=min(8,cell_w*(b-a)/2),fill="#55382f")
-                    label=f"{hour:02d}" if compact else f"{hour:02d}:00"
-                    font=fonts[32 if compact else 28]
-                    box=draw.textbbox((0,0),label,font=font)
-                    draw.text((x+(cell_w-(box[2]-box[0]))/2,cy+9),label,font=font,fill=ink)
-                    lo,hi=x+7,x+cell_w-7
-                    draw.rectangle((lo,cy+cell_h-17,hi,cy+cell_h-10),fill=green)
-                    for a,b in coverage:
-                        draw.rectangle((lo+(hi-lo)*a,cy+cell_h-17,lo+(hi-lo)*b,cy+cell_h-10),fill=coral)
-                y+=((24+columns-1)//columns)*(cell_h+10)+10
-                draw.rectangle((44,y+8,59,y+14),fill=green)
-                draw.text((69,y),"Світло за графіком",font=fonts[23],fill=muted)
-                draw.rectangle((389,y+8,404,y+14),fill=coral)
-                draw.text((414,y),"Відключення",font=fonts[23],fill=muted)
-                y+=48
-            else: y+=24
-        footer=max(y+8,height-110)
-        draw.line((44,footer-14,856,footer-14),fill="#2d4658",width=1)
-        draw.text((44,footer),marker or "Джерело: Рівнеобленерго",font=fonts[23],fill=muted)
-        draw.text((44,footer+40),"@roe_light_notify_bot",font=fonts[26],fill=ink)
-        output=io.BytesIO()
-        image.save(output,"PNG",compress_level=6)
-        return output.getvalue()
-    finally: image.close()
 
-def chart_key(sq,payload,days,marker):
-    data={"v":"hour-grid-2","sq":sq,"payload":payload,"days":days,"marker":marker,"brand":BOT_NAME}
-    return hashlib.sha256(jdump(data).encode()).hexdigest()
 
-async def photo_for(sq,payload,fetched,days,marker,force=False):
-    key=chart_key(sq,payload,days,marker)
-    cached=None if force else db.one("SELECT file_id FROM chart_cache WHERE key=?",(key,))
-    if cached: return key,cached["file_id"]
-    png=await asyncio.to_thread(render_chart,{"sq":sq},payload,fetched,0,marker,days)
-    return key,BufferedInputFile(png,filename=f"schedule-{sq}.png")
 
-async def send_schedule_photo(cid,payload,fetched,sq,days,marker,caption,markup,edit_message=None,valid=None):
-    if len(caption)>1024: return False
-    # One renderer/upload at a time bounds RAM; Telegram file IDs survive restarts.
-    async with chart_lock:
-        key,photo=await photo_for(sq,payload,fetched,days,marker)
-        for attempt in range(2):
-            if valid is not None and not valid(): return False
-            try:
-                if edit_message:
-                    result=await api_call("edit_message_media",cid,message_id=edit_message.message_id,
-                      media=InputMediaPhoto(media=photo,caption=caption),reply_markup=markup)
-                else:
-                    result=await api_call("send_photo",cid,photo=photo,caption=caption,reply_markup=markup)
-                if isinstance(result,Message) and result.photo:
-                    with contextlib.suppress(sqlite3.Error):
-                        db.run("INSERT INTO chart_cache VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET file_id=excluded.file_id,created=excluded.created",(key,result.photo[-1].file_id,now_ts()))
-                return result if isinstance(result,Message) else True
-            except TelegramBadRequest as exc:
-                error=str(exc).lower()
-                if "message is not modified" in error: return True
-                if attempt==0 and isinstance(photo,str) and any(word in error for word in ("file_id","file identifier","wrong file","file reference")):
-                    db.run("DELETE FROM chart_cache WHERE key=?",(key,))
-                    key,photo=await photo_for(sq,payload,fetched,days,marker,True)
-                    continue
-                raise
-    return False
+
 
 
 def fetch_site_snapshot_sync():
@@ -676,9 +561,12 @@ async def refresh_site():
                 old, previous = db.schedule(sq)
                 # A new date alone does not make an unchanged waiting cell news.
                 # Send the daily card only when today's snapshot has outage hours.
-                daily_graph = bool(new_day and payload["days"].get(local_time(fetched).strftime("%d.%m.%Y")))
+                today_key=local_time(fetched).strftime("%d.%m.%Y")
+                today_end=clock_dt(today_key,'24:00').timestamp()
+                daily_graph = bool(new_day and payload["days"].get(today_key) and any(a<today_end for a,b in remaining_intervals(payload,local_time(fetched))))
                 changed = bool(previous and (schedule_changed(old,payload) or daily_graph))
                 db.conn.execute("INSERT INTO schedules VALUES(?,?,?) ON CONFLICT(sq) DO UPDATE SET payload=excluded.payload,fetched=excluded.fetched", (sq,jdump(payload),fetched))
+                cancel_invalid_reminders(sq,payload)
                 if changed:
                     key=f"schedule_revision:{sq}"
                     revision=int(db.get_meta(key,"0"))+1
@@ -687,7 +575,7 @@ async def refresh_site():
                         db.conn.execute("UPDATE outbox SET status='cancelled' WHERE place_id=? AND kind='update' AND status='pending'",(p["id"],))
                         db.enqueue(p["chat_id"],full_graph(p,payload,marker,new_day,old),
                           kind="update",dedupe=f"change-v3:{p['id']}:{revision}",pid=p["id"],expires=fetched+3600,markup=buttons([[("📅 Відкрити графік",f"open:{p['id']}")]]),
-                          context={"chart":{"sq":sq,"snapshot":payload,"days":graph_days(payload,old),"marker":marker,"new_day":new_day}})
+                          context={"schedule":{"sq":sq,"snapshot":payload,"days":graph_days(payload,old),"marker":marker,"new_day":new_day}})
                     for group in db.all("SELECT * FROM group_subscriptions WHERE sq=? AND enabled=1 AND updates=1 AND blocked=0",(sq,)):
                         db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind='group_update' AND status='pending'",(group["chat_id"],))
                         enqueue_group(group,full_graph(group_place(group),payload,marker,new_day,old),
@@ -721,17 +609,21 @@ async def site_loop():
 
 def reminder_text(p,event_ts,kind,ts=None):
     ts=now_ts() if ts is None else ts
+    now=local_time(ts)
     event=local_time(event_ts)
     remaining=duration_text(event_ts-ts)
-    payload,_=db.schedule(p["sq"])
-    if kind=="on":
-        start=next((a for a,b in intervals_for(payload) if int(b.timestamp())==event_ts),None)
-        duration=f"\nТривалість відключення за графіком: {duration_text(event_ts-start.timestamp())}" if start else ""
-        return f"🟢 За {remaining} очікується відновлення\n🏠 {p['name']} · {p['sq']}\nВідновлення {event_label(event,local_time(ts))}, за графіком.{duration}"
+    place=f"🏠 {p['name']} · {p['sq']}"
+    if kind=='on':
+        return f'🟢 За {remaining} очікується відновлення\n{place}\n\nСвітло за графіком — {event_label(event,now)}\n\nЗа даними Рівнеобленерго.'
+    payload,_=db.schedule(p['sq'])
     end=next((b for a,b in intervals_for(payload) if int(a.timestamp())==event_ts),None)
-    interval=f"{event:%H:%M}–{end:%H:%M} · {duration_text(end.timestamp()-event_ts)}" if end else f"{event:%H:%M}"
-    date=f"{event:%d.%m} · " if event.date()!=local_time(ts).date() else ""
-    return f"🔴 За {remaining} — можливе відключення\n🏠 {p['name']} · {p['sq']}\n{date}{interval}\nЗа графіком Рівнеобленерго."
+    start=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
+    details=[f'Початок: {start}']
+    if end:
+        finish=f'{end:%H:%M}' if end.date()==now.date() else event_label(end,now)
+        details.extend([f'Очікуване відновлення: {finish}',f'Тривалість: {duration_text(end.timestamp()-event_ts)}'])
+    return f'🔴 За {remaining} — можливе відключення\n{place}\n\n'+'\n'.join(details)+'\n\nЗа графіком Рівнеобленерго.'
+
 
 def queue_reminders(ts=None):
     ts=now_ts() if ts is None else ts
@@ -775,10 +667,11 @@ def eligible(row):
     if not p or not p["enabled"] or not user or not user["subscribed"]: return False
     if row["kind"]=="update":
         if not p["updates"]: return False
-        chart=json.loads(row["payload"]).get("chart")
-        if chart:
-            if chart["sq"]!=p["sq"]: return False
-            if not any(datetime.strptime(d,"%d.%m.%Y").date()>=local_time().date() for d in chart["days"]): return False
+        context=json.loads(row["payload"])
+        schedule=context.get("schedule") or context.get("chart")  # Queued messages from v2.4 remain readable.
+        if schedule:
+            if schedule["sq"]!=p["sq"]: return False
+            if not any(datetime.strptime(d,"%d.%m.%Y").date()>=local_time().date() for d in schedule["days"]): return False
             _,fetched=db.schedule(p["sq"])
             if not fetched or now_ts()-fetched>STALE_SECONDS: return None
         return True
@@ -797,65 +690,49 @@ async def deliver_once():
     if not row: return False
     allowed=eligible(row)
     if allowed is None:
-        db.run("UPDATE outbox SET due=? WHERE id=?",(ts+30,row["id"]))
+        db.run('UPDATE outbox SET due=? WHERE id=?',(ts+30,row['id']))
         return True
     if not allowed:
-        db.run("UPDATE outbox SET status='cancelled' WHERE id=?",(row["id"],))
+        db.run("UPDATE outbox SET status='cancelled' WHERE id=?",(row['id'],))
         return True
-    payload=json.loads(row["payload"])
-    markup=InlineKeyboardMarkup.model_validate(payload["markup"]) if payload.get("markup") else None
+    payload=json.loads(row['payload'])
+    markup=InlineKeyboardMarkup.model_validate(payload['markup']) if payload.get('markup') else None
     try:
-        if row["kind"]=="ui":
-            async with ui_locks.setdefault(row["chat_id"],asyncio.Lock()):
-                await deliver_ui(row["chat_id"],payload["text"],markup,payload["revision"])
+        if row['kind']=='ui':
+            async with ui_locks.setdefault(row['chat_id'],asyncio.Lock()):
+                await deliver_ui(row['chat_id'],payload['text'],markup,payload['revision'])
         else:
-            text=payload["text"]
-            if row["kind"].startswith("reminder_"):
-                place=db.place(row["chat_id"],row["place_id"])
-                text=reminder_text(place,row["event_ts"],row["kind"].split("_",1)[1])
+            text=payload['text']
+            if row['kind'].startswith('reminder_'):
+                place=db.place(row['chat_id'],row['place_id'])
+                text=reminder_text(place,row['event_ts'],row['kind'].split('_',1)[1])
             extra={}
-            if row["kind"].startswith("group_"):
-                group=group_subscription(row["chat_id"])
-                if row["kind"].startswith("group_reminder_"):
-                    text=reminder_text(group_place(group),row["event_ts"],row["kind"].rsplit("_",1)[1])
-                if group["thread_id"]: extra["message_thread_id"]=group["thread_id"]
-            delivered=False
-            if row["kind"]=="update" and payload.get("chart") and db.media(row["chat_id"])=="photo":
-                chart=payload["chart"]
-                days=[d for d in chart["days"] if datetime.strptime(d,"%d.%m.%Y").date()>=local_time().date()]
-                p=db.place(row["chat_id"],row["place_id"])
-                caption="\n\n".join([text.split("\n",1)[0]]+["\n".join(day_lines(chart["snapshot"],d)) for d in days]+([chart["marker"]] if chart["marker"] else []))
-                if days and any(chart["snapshot"]["days"].get(d) for d in days):
-                    def still_current():
-                        current=db.one("SELECT status FROM outbox WHERE id=?",(row["id"],))
-                        return bool(current and current["status"]=="pending" and row["expires"]>now_ts() and eligible(row) is True)
-                    try:
-                        delivered=await send_schedule_photo(row["chat_id"],chart["snapshot"],db.schedule(chart["sq"])[1],chart["sq"],days,chart["marker"],caption,markup,valid=still_current)
-                    except (OSError,ValueError,TelegramBadRequest):
-                        log.warning("Update image unavailable; using full text")
-                    if not delivered and not still_current(): return True
-            if not delivered:
-                await api_call("send_message",row["chat_id"],text=text,reply_markup=markup,**extra)
+            if row['kind'].startswith('group_'):
+                group=group_subscription(row['chat_id'])
+                if row['kind'].startswith('group_reminder_'):
+                    text=reminder_text(group_place(group),row['event_ts'],row['kind'].rsplit('_',1)[1])
+                if group['thread_id']: extra['message_thread_id']=group['thread_id']
+            await api_call('send_message',row['chat_id'],text=text,reply_markup=markup,**extra)
     except TelegramMigrateToChat as exc:
-        migrate_group(row["chat_id"],exc.migrate_to_chat_id)
+        migrate_group(row['chat_id'],exc.migrate_to_chat_id)
     except TelegramForbiddenError:
-        if row["kind"].startswith("group_"):
-            db.run("UPDATE group_subscriptions SET blocked=1 WHERE chat_id=?",(row["chat_id"],))
-        else: db.mark_blocked(row["chat_id"])
+        if row['kind'].startswith('group_'): db.run('UPDATE group_subscriptions SET blocked=1 WHERE chat_id=?',(row['chat_id'],))
+        else: db.mark_blocked(row['chat_id'])
         with db.conn:
-            db.conn.execute("UPDATE outbox SET status='failed',error='forbidden' WHERE chat_id=? AND status='pending'",(row["chat_id"],))
+            db.conn.execute("UPDATE outbox SET status='failed',error='forbidden' WHERE chat_id=? AND status='pending'",(row['chat_id'],))
     except TelegramRetryAfter as exc:
-        db.set_meta("telegram_pause",now_ts()+int(exc.retry_after)+1)
-        db.run("UPDATE outbox SET due=?,attempts=attempts+1,error='rate_limit' WHERE id=?",(now_ts()+int(exc.retry_after)+1,row["id"]))
+        db.set_meta('telegram_pause',now_ts()+int(exc.retry_after)+1)
+        db.run("UPDATE outbox SET due=?,attempts=attempts+1,error='rate_limit' WHERE id=?",(now_ts()+int(exc.retry_after)+1,row['id']))
     except (TelegramNetworkError,TelegramServerError,TimeoutError,OSError):
-        attempts=row["attempts"]+1
-        db.run("UPDATE outbox SET attempts=?,due=?,error='temporary' WHERE id=?",(attempts,now_ts()+min(300,2**min(attempts,8)),row["id"]))
+        attempts=row['attempts']+1
+        db.run("UPDATE outbox SET attempts=?,due=?,error='temporary' WHERE id=?",(attempts,now_ts()+min(300,2**min(attempts,8)),row['id']))
     except TelegramBadRequest:
-        db.run("UPDATE outbox SET status='failed',error='bad_request' WHERE id=?",(row["id"],))
-        log.warning("Invalid queued delivery: id=%s",row["id"])
+        db.run("UPDATE outbox SET status='failed',error='bad_request' WHERE id=?",(row['id'],))
+        log.warning('Invalid queued delivery: id=%s',row['id'])
     else:
-        db.run("UPDATE outbox SET status='sent',sent=?,error=NULL WHERE id=? AND status='pending'",(now_ts(),row["id"]))
+        db.run("UPDATE outbox SET status='sent',sent=?,error=NULL WHERE id=? AND status='pending'",(now_ts(),row['id']))
     return True
+
 
 async def outbox_loop():
     while True:
@@ -883,7 +760,6 @@ async def maintenance_loop():
             db.run("DELETE FROM sessions WHERE expires<?",(now_ts(),))
             db.run("DELETE FROM drafts WHERE expires<?",(now_ts(),))
             db.run("DELETE FROM feedback WHERE created<?",(now_ts()-90*86400,))
-            db.run("DELETE FROM chart_cache WHERE created<?",(now_ts()-3*86400,))
             for path in (db.directory/"backups").glob("bot-*.sqlite3"):
                 if path.stat().st_mtime<cutoff: path.unlink()
             for path in db.directory.glob("state-before-v2-*.json"):
@@ -1169,7 +1045,7 @@ def settings_keyboard(p):
     return buttons(rows)
 
 def settings_menu():
-    rows=[[("📍 Мої адреси","places")],[("🔔 Сповіщення","alerts")],[("🖼 Формат графіка","media")],[("ℹ️ Про бота","about")],[("✍️ Написати відгук","feedback")]]
+    rows=[[("📍 Мої адреси","places")],[("🔔 Сповіщення","alerts")],[("ℹ️ Про бота","about")],[("✍️ Написати відгук","feedback")]]
     if DONATION_URL.startswith(("https://","http://")):
         markup=buttons(rows+[[("← Назад","home")]])
         markup.inline_keyboard.insert(-1,[InlineKeyboardButton(text="💛 Підтримати ініціативу",url=DONATION_URL)])
@@ -1179,11 +1055,6 @@ def settings_menu():
 async def show_settings(cid):
     await say(cid,"⚙️ Налаштування",settings_menu())
 
-async def show_media(cid):
-    selected=db.media(cid)
-    await say(cid,"Як показувати графік?\nКартинка містить години, дату й підчергу. У підписі залишаються точні інтервали текстом.",
-      buttons([[(f"{'✓ ' if selected=='photo' else ''}Картинка + текст","media:photo")],
-               [(f"{'✓ ' if selected=='text' else ''}Тільки текст","media:text")],[("← Назад","settings")]]))
 
 async def show_alerts(cid):
     p=db.place(cid)
@@ -1228,7 +1099,7 @@ def stats_text():
 def health_text():
     pending=db.one("SELECT COUNT(*) n FROM outbox WHERE status='pending'")["n"]
     failed=db.one("SELECT COUNT(*) n FROM outbox WHERE status='failed' AND created>?",(now_ts()-86400,))["n"]
-    return (f"🩺 Бот v2.4 · погодинні графіки\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
+    return (f"🩺 Бот v2.5 · текстові графіки\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
       f"Послідовних помилок сайту: {db.get_meta('site_failures','0')}\n"
       f"Повідомлень у черзі: {pending}\nНевдалих доставок за добу: {failed}\n"
       f"Остання щоденна копія: {db.get_meta('last_backup','ще немає')}\n"
@@ -1250,30 +1121,9 @@ async def show_about(cid):
 async def view_schedule(cid,offset=0,edit_message=None):
     p=db.place(cid)
     if not p: return await show_places(cid)
-    payload,fetched=db.schedule(p["sq"])
-    day=(local_time()+timedelta(days=offset)).strftime("%d.%m.%Y")
-    if db.media(cid)=="text" or not fetched or now_ts()-fetched>STALE_SECONDS or day not in payload["days"]:
-        return await say(cid,day_text(p,offset),graph_keyboard(offset,cid))
-    return await send_chart(cid,offset,edit_message)
+    return await say(cid,day_text(p,offset),graph_keyboard(offset,cid))
 
-async def send_chart(cid,offset,edit_message=None):
-    p=db.place(cid)
-    if not p: return await show_places(cid)
-    payload,fetched=db.schedule(p["sq"])
-    marker=source_update()
-    day=(local_time()+timedelta(days=offset)).strftime("%d.%m.%Y")
-    if not fetched or now_ts()-fetched>STALE_SECONDS or day not in payload["days"]:
-        return await say(cid,day_text(p,offset),graph_keyboard(offset,cid))
-    try:
-        caption=day_text(p,offset)
-        sent=await send_schedule_photo(cid,payload,fetched,p["sq"],[day],marker,caption,graph_keyboard(offset,cid),edit_message)
-        if sent is False: return await say(cid,caption,graph_keyboard(offset,cid))
-        if isinstance(sent,Message):
-            db.run("INSERT INTO ui_cards VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id,revision=excluded.revision",(cid,sent.message_id,secrets.token_hex(8)))
-    except TelegramForbiddenError: db.mark_blocked(cid)
-    except (OSError,ValueError,TelegramRetryAfter,TelegramNetworkError,TelegramServerError,TelegramBadRequest):
-        log.warning("Chart unavailable")
-        await say(cid,day_text(p,offset),graph_keyboard(offset,cid))
+
 
 
 def recipients(target):
@@ -1517,8 +1367,6 @@ async def callbacks(cb: CallbackQuery):
     data=cb.data or ""
     parts=data.split(":")
     action=parts[0]
-    ui_card=db.one("SELECT message_id FROM ui_cards WHERE chat_id=?",(cid,))
-    photo_to_edit=cb.message if cb.message.photo and ui_card and ui_card["message_id"]==cb.message.message_id else None
     if action=="growth" and len(parts)==2 and parts[1] in ("1","7","30"):
         if cid==ADMIN_ID: return await show_growth(cid,int(parts[1]))
         return
@@ -1538,7 +1386,7 @@ async def callbacks(cb: CallbackQuery):
         offset=int(parts[1]) if len(parts)==2 and parts[1] in ("0","1") else 0
         p=db.place(cid)
         if not p: return await show_places(cid)
-        return await view_schedule(cid,offset,photo_to_edit)
+        return await view_schedule(cid,offset)
     if action=="graphplaces" and len(parts)==2 and parts[1] in ("0","1"):
         offset=int(parts[1])
         rows=[[(f"{p['name']} · {p['sq']}",f"graphplace:{p['id']}:{offset}")] for p in db.places(cid)]
@@ -1549,8 +1397,7 @@ async def callbacks(cb: CallbackQuery):
         db.run("UPDATE users SET selected=? WHERE chat_id=?",(p["id"],cid))
         return await view_schedule(cid,int(parts[2]))
     if action=="media" and (len(parts)==1 or (len(parts)==2 and parts[1] in ("photo","text"))):
-        if len(parts)==2: db.set_media(cid,parts[1])
-        return await show_media(cid)
+        return await say(cid,'Графіки тепер надходять текстом: точні години, короткі повідомлення й без картинок.',settings_menu())
     if action=="welcome_notice" and len(parts)==3 and parts[1].isdigit() and parts[2].isdigit() and int(parts[2]) in NOTICES:
         state=db.session(cid)
         p=db.place(cid,int(parts[1]))
@@ -1587,8 +1434,7 @@ async def callbacks(cb: CallbackQuery):
         p=db.place(cid)
         if not p: return await show_places(cid)
         offset=int(parts[1])
-        if action=="image": return await send_chart(cid,offset,photo_to_edit)
-        return await view_schedule(cid,offset,photo_to_edit)
+        return await view_schedule(cid,offset)
     if action=="sqnew" and len(parts)==2 and parts[1] in SUBQUEUES:
         state=db.session(cid)
         if not state or state["kind"]!="addqueue": return await say(cid,"Цей вибір уже завершено. Відкрийте «Мої адреси».",main_keyboard(cid))
@@ -1702,6 +1548,39 @@ async def handler_error(event):
           kind="admin",dedupe=f"handler-error:{now_ts()//3600}")
     return True
 
+def time_entities(text):
+    """Bold planned event clocks only. Entity offsets use Telegram UTF-16 units."""
+    pattern=re.compile(r'\b(?:[01]\d|2[0-4]):[0-5]\d(?:\s*[–—−-]\s*(?:[01]\d|2[0-4]):[0-5]\d)?\b')
+    entities=[]
+    offset=0
+    for line in text.splitlines(keepends=True):
+        stripped=line.lstrip()
+        allowed=stripped.startswith(('🔴','🟢','Початок:','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳'))
+        if any(word in stripped.lower() for word in ('оновився графік','з’явився графік','графік очікується')): allowed=False
+        if allowed:
+            for match in pattern.finditer(line):
+                start=len(text[:offset+match.start()].encode('utf-16-le'))//2
+                length=len(match.group().encode('utf-16-le'))//2
+                entities.append(MessageEntity(type='bold',offset=start,length=length))
+        offset+=len(line)
+    return entities
+
+def cancel_invalid_reminders(sq,payload):
+    valid={'reminder_off':{int(a.timestamp()) for a,b in intervals_for(payload)},
+           'reminder_on':{int(b.timestamp()) for a,b in intervals_for(payload)}}
+    rows=db.all("SELECT o.id,o.kind,o.event_ts FROM outbox o JOIN places p ON p.id=o.place_id WHERE p.sq=? AND o.status='pending' AND o.kind IN ('reminder_off','reminder_on')",(sq,))
+    for row in rows:
+        if row['event_ts'] not in valid[row['kind']]:
+            db.conn.execute("UPDATE outbox SET status='cancelled' WHERE id=? AND status='pending'",(row['id'],))
+
+
+
+def remaining_intervals(payload,now=None):
+    now=now or local_time()
+    return [(int(max(a,now).timestamp()),int(b.timestamp())) for a,b in intervals_for(payload) if b>now]
+
+
+
 async def main():
     global db,bot
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -1721,7 +1600,7 @@ async def main():
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
         tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop)]
-        log.info("Light bot v2.4 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        log.info("Light bot v2.5 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
@@ -1731,6 +1610,7 @@ async def main():
 
 if __name__=="__main__":
     asyncio.run(main())
+
 
 
 
