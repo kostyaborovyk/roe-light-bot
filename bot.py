@@ -1,4 +1,4 @@
-"""ROE light bot v2.5: text schedules. Credentials come from environment."""
+"""ROE light bot v2.6: compact mobile notifications. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -479,22 +479,45 @@ def day_text(p,offset=0):
 
 
 def full_graph(p,payload,marker,new_day=False,previous=None):
-    today=local_time().date()
+    now=local_time()
+    today=now.date()
     dates=set(payload['days'])|set(payload['pending'])|set((previous or {}).get('days',{}))
     dates.add(today.strftime('%d.%m.%Y'))
     days=sorted((d for d in dates if datetime.strptime(d,'%d.%m.%Y').date()>=today),key=lambda d:datetime.strptime(d,'%d.%m.%Y'))
+    today_key=today.strftime('%d.%m.%Y')
+    today_end=clock_dt(today_key,'24:00')
+    has_later_plan=any(datetime.strptime(d,'%d.%m.%Y').date()>today and d in payload['days'] for d in days)
+    today_finished=today_key in payload['days'] and not any(a<today_end and b>now for a,b in intervals_for(payload))
+    fold_today=bool(today_finished and has_later_plan)
+    if fold_today: days=[d for d in days if d!=today_key]
     has_hours=any(payload['days'].get(d) for d in days)
     known=any(d in payload['days'] for d in days)
-    if new_day: heading='📅 Графік на сьогодні'
+    if new_day: heading='📅 Графік на завтра' if fold_today else '📅 Графік на сьогодні'
     elif not known: heading='⚪ Графік очікується'
     elif not has_hours: heading='🟢 Оновився графік'
-    elif previous is not None and not remaining_intervals(previous): heading='📅 З’явився графік'
+    elif previous is not None and not any(datetime.strptime(d,'%d.%m.%Y').date()>=today for d in previous['days']): heading='📅 З’явився графік'
     else: heading='🔄 Оновився графік'
-    blocks=[f"{heading} · {p['name']} · {p['sq']}"]
-    blocks.extend('\n'.join(day_lines(payload,d)) for d in days)
+    blocks=[f"{heading}\n🏠 {p['name']} · {p['sq']}"]
+    for day in days:
+        lines=day_lines(payload,day)
+        if payload['days'].get(day):
+            start,end=clock_dt(day,'00:00'),clock_dt(day,'24:00')
+            total=sum(max(0,min(b,end).timestamp()-max(a,start).timestamp()) for a,b in intervals_for(payload))
+            lines=[f'{lines[0]} · {duration_text(total)}']+lines[1:-1]
+        blocks.append('\n'.join(lines))
+    if fold_today: blocks.append('Сьогодні відключень за графіком більше немає.')
     if not known: blocks.append('Години відключень на сайті поки не вказані.\nПовідомлю, коли з’явиться графік.')
     if marker: blocks.append(source_update(marker))
     return '\n\n'.join(blocks)[:3900]
+
+def update_keyboard(p):
+    return buttons([[("📅 Сьогодні",f"open:{p['id']}:0"),("📅 Завтра",f"open:{p['id']}:1")]])
+
+def reminder_keyboard(p,event_ts,ts=None):
+    now=local_time(now_ts() if ts is None else ts)
+    offset=int(local_time(event_ts).date()==(now+timedelta(days=1)).date())
+    action=f"open:{p['id']}:{offset}" if 'id' in p else f'g:view:{offset}'
+    return buttons([[("📅 Мій графік" if 'id' in p else "📅 Графік",action)]])
 
 
 def schedule_changed(old,new):
@@ -574,7 +597,7 @@ async def refresh_site():
                     for p in db.all("SELECT p.* FROM places p JOIN users u ON u.chat_id=p.chat_id WHERE p.sq=? AND p.enabled=1 AND p.updates=1 AND u.subscribed=1 AND u.blocked=0",(sq,)):
                         db.conn.execute("UPDATE outbox SET status='cancelled' WHERE place_id=? AND kind='update' AND status='pending'",(p["id"],))
                         db.enqueue(p["chat_id"],full_graph(p,payload,marker,new_day,old),
-                          kind="update",dedupe=f"change-v3:{p['id']}:{revision}",pid=p["id"],expires=fetched+3600,markup=buttons([[("📅 Відкрити графік",f"open:{p['id']}")]]),
+                          kind="update",dedupe=f"change-v3:{p['id']}:{revision}",pid=p["id"],expires=fetched+3600,markup=update_keyboard(p),
                           context={"schedule":{"sq":sq,"snapshot":payload,"days":graph_days(payload,old),"marker":marker,"new_day":new_day}})
                     for group in db.all("SELECT * FROM group_subscriptions WHERE sq=? AND enabled=1 AND updates=1 AND blocked=0",(sq,)):
                         db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind='group_update' AND status='pending'",(group["chat_id"],))
@@ -614,7 +637,8 @@ def reminder_text(p,event_ts,kind,ts=None):
     remaining=duration_text(event_ts-ts)
     place=f"🏠 {p['name']} · {p['sq']}"
     if kind=='on':
-        return f'🟢 За {remaining} очікується відновлення\n{place}\n\nСвітло за графіком — {event_label(event,now)}\n\nЗа даними Рівнеобленерго.'
+        clock=f'О {event:%H:%M}' if event.date()==now.date() else event_label(event,now).capitalize()
+        return f'🟢 Очікується відновлення\n{place}\n\n{clock} · через {remaining}\nЗа графіком Рівнеобленерго.'
     payload,_=db.schedule(p['sq'])
     end=next((b for a,b in intervals_for(payload) if int(a.timestamp())==event_ts),None)
     start=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
@@ -642,7 +666,7 @@ def queue_reminders(ts=None):
                     if not notify<=ts<event_ts or ts-notify>grace: continue
                     text=reminder_text(p,event_ts,kind,ts)
                     db.enqueue(p["chat_id"],text,kind=f"reminder_{kind}",pid=p["id"],event=event_ts,notice=notice,
-                      expires=event_ts,dedupe=f"reminder:{p['id']}:{kind}:{event_ts}:{notice}")
+                      expires=event_ts,dedupe=f"reminder:{p['id']}:{kind}:{event_ts}:{notice}",markup=reminder_keyboard(p,event_ts,ts))
     queue_group_reminders(ts)
 
 async def reminder_loop():
@@ -706,11 +730,15 @@ async def deliver_once():
             if row['kind'].startswith('reminder_'):
                 place=db.place(row['chat_id'],row['place_id'])
                 text=reminder_text(place,row['event_ts'],row['kind'].split('_',1)[1])
+                markup=reminder_keyboard(place,row['event_ts'])
+            elif row['kind']=='update':
+                markup=update_keyboard(db.place(row['chat_id'],row['place_id'])) if row['place_id'] else markup
             extra={}
             if row['kind'].startswith('group_'):
                 group=group_subscription(row['chat_id'])
                 if row['kind'].startswith('group_reminder_'):
                     text=reminder_text(group_place(group),row['event_ts'],row['kind'].rsplit('_',1)[1])
+                    markup=reminder_keyboard(group_place(group),row['event_ts'])
                 if group['thread_id']: extra['message_thread_id']=group['thread_id']
             await api_call('send_message',row['chat_id'],text=text,reply_markup=markup,**extra)
     except TelegramMigrateToChat as exc:
@@ -1099,7 +1127,7 @@ def stats_text():
 def health_text():
     pending=db.one("SELECT COUNT(*) n FROM outbox WHERE status='pending'")["n"]
     failed=db.one("SELECT COUNT(*) n FROM outbox WHERE status='failed' AND created>?",(now_ts()-86400,))["n"]
-    return (f"🩺 Бот v2.5 · текстові графіки\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
+    return (f"🩺 Бот v2.6 · компактні сповіщення\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
       f"Послідовних помилок сайту: {db.get_meta('site_failures','0')}\n"
       f"Повідомлень у черзі: {pending}\nНевдалих доставок за добу: {failed}\n"
       f"Остання щоденна копія: {db.get_meta('last_backup','ще немає')}\n"
@@ -1377,11 +1405,11 @@ async def callbacks(cb: CallbackQuery):
     else:
         revision=secrets.token_hex(8)
         db.run("INSERT INTO ui_cards VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id,revision=excluded.revision",(cid,cb.message.message_id,revision))
-    if action=="open" and len(parts)==2 and parts[1].isdigit():
+    if action=="open" and len(parts) in (2,3) and parts[1].isdigit() and (len(parts)==2 or parts[2] in ('0','1')):
         p=db.place(cid,int(parts[1]))
         if not p: return await say(cid,"Ця адреса вже недоступна.",main_keyboard(cid))
         db.run("UPDATE users SET selected=? WHERE chat_id=?",(p["id"],cid))
-        return await view_schedule(cid)
+        return await view_schedule(cid,int(parts[2]) if len(parts)==3 else 0)
     if action=="graph":
         offset=int(parts[1]) if len(parts)==2 and parts[1] in ("0","1") else 0
         p=db.place(cid)
@@ -1555,7 +1583,7 @@ def time_entities(text):
     offset=0
     for line in text.splitlines(keepends=True):
         stripped=line.lstrip()
-        allowed=stripped.startswith(('🔴','🟢','Початок:','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳'))
+        allowed=stripped.startswith(('🔴','🟢','Початок:','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
         if any(word in stripped.lower() for word in ('оновився графік','з’явився графік','графік очікується')): allowed=False
         if allowed:
             for match in pattern.finditer(line):
@@ -1600,7 +1628,7 @@ async def main():
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
         tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop)]
-        log.info("Light bot v2.5 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        log.info("Light bot v2.6 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
@@ -1610,6 +1638,7 @@ async def main():
 
 if __name__=="__main__":
     asyncio.run(main())
+
 
 
 
