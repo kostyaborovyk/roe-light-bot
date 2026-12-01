@@ -1,4 +1,4 @@
-"""ROE light bot v2.8: menu replies arrive as new messages. Credentials come from environment."""
+"""ROE light bot v2.9: on-demand community light reports. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -54,8 +54,8 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('private_group_settings_v27'):
-            self.backup()  # Preserve subscribers, groups and topics before the private-panel release.
+        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('community_light_v29'):
+            self.backup()  # Preserve all existing data before adding community-report tables.
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS users(chat_id INTEGER PRIMARY KEY,created INTEGER NOT NULL,
@@ -73,6 +73,10 @@ class Store:
         CREATE INDEX IF NOT EXISTS outbox_due ON outbox(status,due,id);
         CREATE TABLE IF NOT EXISTS reports(chat_id INTEGER NOT NULL,sq TEXT NOT NULL,is_on INTEGER NOT NULL,
           created INTEGER NOT NULL,PRIMARY KEY(chat_id,sq));
+        CREATE TABLE IF NOT EXISTS light_periods(sq TEXT PRIMARY KEY,payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS light_votes(chat_id INTEGER NOT NULL,sq TEXT NOT NULL,period_key TEXT NOT NULL,
+          is_on INTEGER NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(chat_id,sq));
+        CREATE INDEX IF NOT EXISTS light_votes_period ON light_votes(sq,period_key,created);
         CREATE TABLE IF NOT EXISTS sessions(chat_id INTEGER PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS drafts(token TEXT PRIMARY KEY,chat_id INTEGER NOT NULL,target TEXT NOT NULL,text TEXT NOT NULL,expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS ui_cards(chat_id INTEGER PRIMARY KEY,message_id INTEGER,revision TEXT NOT NULL);
@@ -98,6 +102,7 @@ class Store:
             self.init_growth()
             if not self.get_meta('text_release_v25'): self.set_meta('text_release_v25','1')
             if not self.get_meta('private_group_settings_v27'): self.set_meta('private_group_settings_v27','1')
+            if not self.get_meta('community_light_v29'): self.set_meta('community_light_v29','1')
         except Exception:
             self.conn.close()
             raise
@@ -320,7 +325,7 @@ growth_locks = {}
 def buttons(rows):
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t, callback_data=c) for t,c in row] for row in rows])
 def main_keyboard(cid=None):
-    rows=[[("📅 Графік","graph")],[("💡 Повідомити про світло","reports")],[("⚙️ Налаштування","settings")]]
+    rows=[[("📅 Графік","graph")],[("💡 Чи є світло?","reports")],[("⚙️ Налаштування","settings")]]
     if cid is not None and len(db.places(cid))>1:
         p=db.place(cid)
         rows.insert(0,[(f"🏠 {p['name'][:30]} ▾","switchplace")])
@@ -342,8 +347,8 @@ def with_home(markup=None):
 async def api_call(method, cid, **kwargs):
     global last_delivery
     if cid<0 and method in ('send_message','edit_message_text','edit_message_reply_markup'):
-        # Last-mile guarantee: even old queued payloads cannot publish group controls.
-        kwargs['reply_markup']=None
+        # Only safe links to community reports may appear publicly; settings stay private.
+        kwargs['reply_markup']=public_light_markup(kwargs.get('reply_markup'))
     if method in ('send_message','edit_message_text') and 'text' in kwargs and 'entities' not in kwargs:
         kwargs['entities']=time_entities(kwargs['text'])
     async with delivery_lock:
@@ -390,13 +395,146 @@ async def say(cid,text,markup=None):
         except TelegramBadRequest:
             log.warning("Invalid reply for chat=%s",cid)
     return None
-def report_summary(sq):
-    rows = db.all("SELECT is_on,created FROM reports WHERE sq=? AND created>?", (sq,now_ts()-REPORT_TTL))
-    if not rows: return ""
-    on = sum(r["is_on"] for r in rows)
-    return (f"👥 За останні 10 хв: світло є — {on}, немає — {len(rows)-on}.\n"
-      f"Останнє повідомлення: {stamp(max(r['created'] for r in rows))}.\n"
-      "Це відгуки з різних місць підчерги, а не перевірка вашого будинку.")
+def report_summary(sq,period=None):
+    period=period or light_period(sq)
+    cutoff=now_ts()-3600 if period['kind']=='unknown' else period['start']
+    stats={r['is_on']:r for r in db.all('SELECT is_on,COUNT(*) n,MAX(created) latest FROM light_votes WHERE sq=? AND period_key=? AND created>=? AND created<=? GROUP BY is_on',
+                                      (sq,period['key'],cutoff,now_ts()))}
+    if not stats: return 'Свіжих повідомлень поки немає. Можете повідомити першими.'
+    lines=[]
+    order=(1,0) if period['kind']=='off' else (0,1)
+    for value in order:
+        count=stats.get(value,{}).get('n',0)
+        noun='людина' if count%10==1 and count%100!=11 else 'люди' if count%10 in (2,3,4) and count%100 not in (12,13,14) else 'людей'
+        lines.append(f"{'🟢 Світло є' if value else '🔴 Світла немає'} — {count} {noun}")
+    if period['kind']=='unknown': lines.append('\nВідповіді за останню годину.')
+    else: lines.append(f"\nВідповіді за поточний період, із {light_clock(period['start'])}.")
+    for value,label in ((1,'є'),(0,'немає')):
+        if value in stats: lines.append(f"Остання відповідь «{label}»: {light_clock(stats[value]['latest'])}")
+    return '\n'.join(lines)
+
+def light_clock(ts):
+    value=local_time(ts)
+    return value.strftime('%H:%M') if value.date()==local_time().date() else value.strftime('%d.%m %H:%M')
+
+def light_period(sq):
+    """Persist an epoch for the actual current phase, independent of page timestamps."""
+    ts=now_ts();now=local_time(ts);day=now.strftime('%d.%m.%Y')
+    payload,fetched=db.schedule(sq)
+    stored=db.one('SELECT payload FROM light_periods WHERE sq=?',(sq,))
+    old=json.loads(stored['payload']) if stored else None
+    intervals=intervals_for(payload)
+    active=next(((a,b) for a,b in intervals if a<=now<b),None)
+    fresh=bool(fetched and ts-fetched<=STALE_SECONDS)
+    period={'kind':'unknown','start':ts,'end':None,'start_real':False,'end_real':False}
+    if fresh and (day in payload['days'] or active):
+        if active:
+            a,b=active
+            period.update(kind='off',start=int(a.timestamp()),end=int(b.timestamp()),start_real=True,end_real=True)
+        else:
+            # Find continuous published coverage, so midnight is not an outage boundary.
+            first=now.replace(hour=0,minute=0,second=0,microsecond=0)
+            while (first-timedelta(days=1)).strftime('%d.%m.%Y') in payload['days']:
+                first-=timedelta(days=1)
+            last=now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)
+            while last.strftime('%d.%m.%Y') in payload['days']: last+=timedelta(days=1)
+            previous=[b for a,b in intervals if first<=b<=now]
+            following=[a for a,b in intervals if now<a<last]
+            period.update(kind='on',start=int(max(previous).timestamp()) if previous else int(first.timestamp()),
+                          end=int(min(following).timestamp()) if following else int(last.timestamp()),
+                          start_real=bool(previous),end_real=bool(following))
+    same=bool(old and old['kind']==period['kind'])
+    if same and period['kind']=='off':
+        # Dropping yesterday's row must not reset an outage that spans midnight.
+        carry=(period['start']==int(now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+               and old['start']<period['start']<old['end'] and old['end']==period['end'])
+        same=bool((old['start']==period['start'] or carry) and old['end']==period['end'])
+        if carry: period['start']=old['start']
+    elif same and period['kind']=='on':
+        midnight=int(now.replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+        tomorrow=int((now.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1)).timestamp())
+        # An actual boundary crossed, or a changed boundary today, starts a new epoch.
+        crossed=old['end_real'] and old['end']<=ts
+        moved_start=period['start_real'] and period['start']!=old['start']
+        changed_end=(old['end_real'] or period['end_real']) and old['end']!=period['end'] and min(old['end'],period['end'])<tomorrow
+        gap=old.get('checked',ts)<midnight and period['start']>=midnight and old['end']<midnight
+        same=not (crossed or moved_start or changed_end or gap)
+        if same:
+            period['start']=old['start'];period['start_real']=old['start_real']
+    if same and period['kind']=='unknown': period['start']=old['start']
+    period['key']=old['key'] if same else secrets.token_hex(6)
+    period['checked']=ts
+    if period!=old:
+        execute=db.conn.execute if db.conn.in_transaction else db.run
+        execute('INSERT INTO light_periods VALUES(?,?) ON CONFLICT(sq) DO UPDATE SET payload=excluded.payload',(sq,jdump(period)))
+    return period
+
+def light_vote_rows(sq,period):
+    cutoff=now_ts()-3600 if period['kind']=='unknown' else period['start']
+    return db.all('SELECT is_on,created FROM light_votes WHERE sq=? AND period_key=? AND created>=? AND created<=?',
+                  (sq,period['key'],cutoff,now_ts()))
+
+def cleanup_light_votes():
+    for row in db.all('SELECT sq FROM light_periods'): light_period(row['sq'])
+    db.run("DELETE FROM light_votes WHERE NOT EXISTS (SELECT 1 FROM light_periods p WHERE p.sq=light_votes.sq AND json_extract(p.payload,'$.key')=light_votes.period_key)")
+    db.run("DELETE FROM light_votes WHERE created<? AND sq IN (SELECT sq FROM light_periods WHERE json_extract(payload,'$.kind')='unknown')",(now_ts()-3600,))
+
+def light_notification_buttons(sq,public=False):
+    if public:
+        username=db.get_meta('bot_username','roe_light_notify_bot')
+        return [InlineKeyboardButton(text=label,url=f'https://t.me/{username}?start=light_{sq.replace(".","-")}_{mode}')
+                for label,mode in (('💡 Повідомити','ask'),('👀 Чи є світло?','view'))]
+    return [InlineKeyboardButton(text=label,callback_data=f'light:{sq}:{mode}')
+            for label,mode in (('💡 Повідомити','ask'),('👀 Чи є світло?','view'))]
+
+def public_light_markup(markup):
+    if not isinstance(markup,InlineKeyboardMarkup): return None
+    allowed={button.url for sq in SUBQUEUES for button in light_notification_buttons(sq,public=True)}
+    rows=[[b for b in row if b.url in allowed and not b.callback_data] for row in markup.inline_keyboard]
+    rows=[row for row in rows if row]
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+async def show_light(cid,sq,ask=False,note=''):
+    if sq not in SUBQUEUES or cid<=0: return
+    period=light_period(sq)
+    payload,_=db.schedule(sq)
+    blocks=[f'💡 Чи є світло? · підчерга {sq}']
+    if note: blocks.append(note)
+    if period['kind']=='off': blocks.append(f"🔴 За графіком відключення: {local_time(period['start']):%H:%M}–{local_time(period['end']):%H:%M}")
+    elif period['kind']=='on':
+        line='🟢 За графіком зараз має бути світло.'
+        event,kind=next_event(payload,local_time())
+        if event and kind=='off':
+            end=next(b for a,b in intervals_for(payload) if a==event)
+            prefix='Завтра' if event.date()>local_time().date() else 'Наступне відключення'
+            line+=f'\n🔴 {prefix}: {event:%H:%M}–{end:%H:%M}'
+        blocks.append(line)
+    else: blocks.append('⚪ Графік поки очікується або дані недоступні.\nПоказуємо відповіді за останню годину.')
+    if ask: blocks.append('Чи є світло у вас зараз? Оберіть відповідь нижче.')
+    blocks.append(report_summary(sq,period))
+    blocks.append('Це повідомлення користувачів із різних будинків підчерги. У вас ситуація може відрізнятися.')
+    own=db.one('SELECT is_on,created FROM light_votes WHERE chat_id=? AND sq=? AND period_key=?',(cid,sq,period['key']))
+    valid_own=own and (period['kind']!='unknown' or own['created']>=now_ts()-3600)
+    labels=('🟢 У мене є','🔴 У мене немає')
+    rows=[[(('✓ ' if valid_own and own['is_on']==value else '')+label,f"light:{sq}:vote:{period['key']}:{value}") for label,value in zip(labels,(1,0))],
+          [('🔄 Оновити',f'light:{sq}:view')],[('🏠 На головну','home')]]
+    return await say(cid,'\n\n'.join(blocks),buttons(rows))
+
+async def light_callback(cid,parts):
+    if len(parts)<3 or parts[1] not in SUBQUEUES: return
+    sq=parts[1]
+    if len(parts)==3 and parts[2] in ('view','ask'): return await show_light(cid,sq,parts[2]=='ask')
+    if len(parts)!=5 or parts[2]!='vote' or parts[4] not in ('0','1'): return
+    period=light_period(sq)
+    if parts[3]!=period['key']:
+        return await show_light(cid,sq,True,'Період графіка змінився. Підтвердіть, чи є світло у вас зараз.')
+    value=int(parts[4])
+    old=db.one('SELECT * FROM light_votes WHERE chat_id=? AND sq=?',(cid,sq))
+    if not old or old['period_key']!=period['key'] or old['is_on']!=value or now_ts()-old['created']>=30:
+        db.run('INSERT INTO light_votes VALUES(?,?,?,?,?) ON CONFLICT(chat_id,sq) DO UPDATE SET period_key=excluded.period_key,is_on=excluded.is_on,created=excluded.created',
+               (cid,sq,period['key'],value,now_ts()))
+    note='✅ Враховано: у вас '+('світло є.' if value else 'світла немає.')+'\nЯкщо ситуація зміниться, змініть відповідь.'
+    return await show_light(cid,sq,note=note)
 def source_update(marker=None):
     marker=marker if marker is not None else db.get_meta("marker","")
     return marker.strip() if marker else ""
@@ -514,14 +652,18 @@ def full_graph(p,payload,marker,new_day=False,previous=None):
     return '\n\n'.join(blocks)[:3900]
 
 def update_keyboard(p):
-    return buttons([[("📅 Сьогодні",f"open:{p['id']}:0"),("📅 Завтра",f"open:{p['id']}:1")]])
+    markup=buttons([[("📅 Сьогодні",f"open:{p['id']}:0"),("📅 Завтра",f"open:{p['id']}:1")]])
+    markup.inline_keyboard.append(light_notification_buttons(p['sq']))
+    return markup
 
 def reminder_keyboard(p,event_ts,ts=None):
-    if 'id' not in p: return None
+    if 'id' not in p: return group_graph_keyboard(p['sq'])
     now=local_time(now_ts() if ts is None else ts)
     offset=int(local_time(event_ts).date()==(now+timedelta(days=1)).date())
     action=f"open:{p['id']}:{offset}" if 'id' in p else f'g:view:{offset}'
-    return buttons([[("📅 Мій графік" if 'id' in p else "📅 Графік",action)]])
+    markup=buttons([[("📅 Мій графік" if 'id' in p else "📅 Графік",action)]])
+    markup.inline_keyboard.append(light_notification_buttons(p['sq']))
+    return markup
 
 
 def schedule_changed(old,new):
@@ -593,6 +735,7 @@ async def refresh_site():
                 daily_graph = bool(new_day and payload["days"].get(today_key) and any(a<today_end for a,b in remaining_intervals(payload,local_time(fetched))))
                 changed = bool(previous and (schedule_changed(old,payload) or daily_graph))
                 db.conn.execute("INSERT INTO schedules VALUES(?,?,?) ON CONFLICT(sq) DO UPDATE SET payload=excluded.payload,fetched=excluded.fetched", (sq,jdump(payload),fetched))
+                light_period(sq)
                 cancel_invalid_reminders(sq,payload)
                 if changed:
                     key=f"schedule_revision:{sq}"
@@ -607,7 +750,7 @@ async def refresh_site():
                         db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind='group_update' AND status='pending'",(group["chat_id"],))
                         enqueue_group(group,full_graph(group_place(group),payload,marker,new_day,old),
                           "group_update",f"group-change:{group['chat_id']}:{group['revision']}:{revision}",
-                          markup=group_graph_keyboard(),expires=fetched+3600)
+                          markup=group_graph_keyboard(sq),expires=fetched+3600)
             db.conn.execute("INSERT INTO meta VALUES('schedule_day',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(day,))
             db.conn.execute("INSERT INTO meta VALUES('last_good',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(str(fetched),))
             db.conn.execute("INSERT INTO meta VALUES('marker',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(marker,))
@@ -740,6 +883,7 @@ async def deliver_once():
             extra={}
             if row['kind'].startswith('group_'):
                 group=group_subscription(row['chat_id'])
+                markup=group_graph_keyboard(group['sq'])
                 if row['kind'].startswith('group_reminder_'):
                     text=reminder_text(group_place(group),row['event_ts'],row['kind'].rsplit('_',1)[1])
                     markup=reminder_keyboard(group_place(group),row['event_ts'])
@@ -789,6 +933,7 @@ async def maintenance_loop():
             cutoff=now_ts()-14*86400
             db.run("DELETE FROM outbox WHERE status<>'pending' AND created<?",(cutoff,))
             db.run("DELETE FROM reports WHERE created<?",(now_ts()-REPORT_TTL,))
+            cleanup_light_votes()
             db.run("DELETE FROM sessions WHERE expires<?",(now_ts(),))
             db.run("DELETE FROM drafts WHERE expires<?",(now_ts(),))
             db.run("DELETE FROM feedback WHERE created<?",(now_ts()-90*86400,))
@@ -812,8 +957,8 @@ def group_subscription(cid):
 def group_place(group):
     return {"name":"Будинок","sq":group["sq"]}
 
-def group_graph_keyboard():
-    return None
+def group_graph_keyboard(sq=None):
+    return InlineKeyboardMarkup(inline_keyboard=[light_notification_buttons(sq,public=True)]) if sq in SUBQUEUES else None
 
 def group_queue_keyboard(revision):
     rows=[[(sq,f"g:sq:{revision}:{sq}") for sq in SUBQUEUES[i:i+2]] for i in range(0,12,2)]
@@ -1056,7 +1201,7 @@ def stats_text():
 def health_text():
     pending=db.one("SELECT COUNT(*) n FROM outbox WHERE status='pending'")["n"]
     failed=db.one("SELECT COUNT(*) n FROM outbox WHERE status='failed' AND created>?",(now_ts()-86400,))["n"]
-    return (f"🩺 Бот v2.8 · нові відповіді меню\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
+    return (f"🩺 Бот v2.9 · повідомлення про світло\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
       f"Послідовних помилок сайту: {db.get_meta('site_failures','0')}\n"
       f"Повідомлень у черзі: {pending}\nНевдалих доставок за добу: {failed}\n"
       f"Остання щоденна копія: {db.get_meta('last_backup','ще немає')}\n"
@@ -1245,6 +1390,10 @@ async def messages(message: Message):
         db.run("DELETE FROM ui_cards WHERE chat_id=?",(cid,))
         db.clear_session(cid)
         if command=="/start":
+            argument=text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1))==2 else ''
+            match=re.fullmatch(r'light_([1-6]-[12])_(ask|view)',argument)
+            if match:
+                return await show_light(cid,match[1].replace('-','.'),match[2]=='ask')
             db.run("UPDATE users SET subscribed=1 WHERE chat_id=?",(cid,))
             if not db.places(cid):
                 db.session(cid,"addqueue",{"name":"Дім"})
@@ -1340,6 +1489,7 @@ async def callbacks(cb: CallbackQuery):
         revision=secrets.token_hex(8)
         db.run("INSERT INTO ui_cards VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id,revision=excluded.revision",(cid,cb.message.message_id,revision))
     if data=='mygroups': return await show_my_groups(cid)
+    if action=='light': return await light_callback(cid,parts)
     if action=="open" and len(parts) in (2,3) and parts[1].isdigit() and (len(parts)==2 or parts[2] in ('0','1')):
         p=db.place(cid,int(parts[1]))
         if not p: return await say(cid,"Ця адреса вже недоступна.",main_keyboard(cid))
@@ -1447,16 +1597,12 @@ async def callbacks(cb: CallbackQuery):
     if data=="reports":
         p=db.place(cid)
         if not p: return await show_places(cid)
-        return await say(cid,f"💡 {p['name']} · {p['sq']}\nЧи є світло у вас зараз?\n\n"+report_summary(p["sq"]),
-          buttons([[("🟢 Є світло",f"report:{p['id']}:1"),("🔴 Немає",f"report:{p['id']}:0")],[("⬅️ Меню","home")]]))
+        return await show_light(cid,p['sq'])
     if action=="report" and len(parts)==3 and parts[1].isdigit() and parts[2] in ("0","1"):
         p=db.place(cid,int(parts[1]))
         if not p: return await show_places(cid)
-        last=db.one("SELECT * FROM reports WHERE chat_id=? AND sq=?",(cid,p["sq"]))
-        if last and now_ts()-last["created"]<30:
-            return await say(cid,"Повідомлення вже враховано. Оновити його можна через 30 секунд.",main_keyboard(cid))
-        db.run("INSERT INTO reports VALUES(?,?,?,?) ON CONFLICT(chat_id,sq) DO UPDATE SET is_on=excluded.is_on,created=excluded.created",(cid,p["sq"],int(parts[2]),now_ts()))
-        return await say(cid,"Дякую! Повідомлення враховується протягом 10 хвилин.\n\n"+report_summary(p["sq"]),main_keyboard(cid))
+        # Old buttons have no period token: ask again instead of recording a stale vote.
+        return await show_light(cid,p['sq'],True)
     if action=="admin" and len(parts)==2:
         if cid==ADMIN_ID: return await admin_action(cid,parts[1])
         return
@@ -1478,7 +1624,7 @@ async def callbacks(cb: CallbackQuery):
         return await say(cid,f"✅ У чергу додано {len(targets)} повідомлень. Доставка відбувається поступово.",admin_keyboard())
     if data=="deleteconfirm":
         with db.conn:
-            for table in ("places","outbox","reports","sessions","drafts","feedback","ui_cards"):
+            for table in ("places","outbox","reports","light_votes","sessions","drafts","feedback","ui_cards"):
                 db.conn.execute(f"DELETE FROM {table} WHERE chat_id=?",(cid,))
             db.conn.execute("DELETE FROM users WHERE chat_id=?",(cid,))
         return await say(cid,"Ваші дані видалено з робочої бази. Резервні копії зберігаються до 14 днів. Почати заново: /start.")
@@ -1812,6 +1958,8 @@ async def main():
     try:
         # Discard no queued Telegram updates. Never start a second polling instance.
         await bot.delete_webhook(drop_pending_updates=False)
+        me=await bot.get_me()
+        if me.username: db.set_meta('bot_username',me.username)
         with contextlib.suppress(TelegramBadRequest,TelegramNetworkError,TelegramRetryAfter,TelegramServerError):
             await bot.set_my_commands([BotCommand(command=c,description=d) for c,d in [
               ("start","Почати / увімкнути сповіщення"),("status","Поточний стан"),
@@ -1821,7 +1969,7 @@ async def main():
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
         tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop,hide_legacy_group_panels)]
-        log.info("Light bot v2.8 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        log.info("Light bot v2.9 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
@@ -1831,6 +1979,7 @@ async def main():
 
 if __name__=="__main__":
     asyncio.run(main())
+
 
 
 
