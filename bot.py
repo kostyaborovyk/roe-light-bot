@@ -1,4 +1,4 @@
-"""ROE light bot v2.6: compact mobile notifications. Credentials come from environment."""
+"""ROE light bot v2.7: group controls stay in private chats. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -15,6 +15,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse, parse_qs
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -53,8 +54,8 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('text_release_v25'):
-            self.backup()  # Preserve the current subscribers before the text release.
+        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('private_group_settings_v27'):
+            self.backup()  # Preserve subscribers, groups and topics before the private-panel release.
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS users(chat_id INTEGER PRIMARY KEY,created INTEGER NOT NULL,
@@ -84,13 +85,19 @@ class Store:
           updates INTEGER NOT NULL DEFAULT 1,off_alert INTEGER NOT NULL DEFAULT 0,
           on_alert INTEGER NOT NULL DEFAULT 0,blocked INTEGER NOT NULL DEFAULT 0,
           revision INTEGER NOT NULL DEFAULT 1,thread_id INTEGER,created INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS group_registry(chat_id INTEGER PRIMARY KEY,title TEXT NOT NULL DEFAULT '',
+          is_forum INTEGER NOT NULL DEFAULT 0,active INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE IF NOT EXISTS group_topics(chat_id INTEGER NOT NULL,thread_id INTEGER NOT NULL,title TEXT NOT NULL,
+          PRIMARY KEY(chat_id,thread_id));
         """)
+        self.run("INSERT OR IGNORE INTO group_registry(chat_id,active,is_forum) SELECT chat_id,1-blocked,CASE WHEN thread_id IS NULL THEN 0 ELSE 1 END FROM group_subscriptions")
         try:
             self.migrate(legacy)
             # Public Telegram names are not needed for notifications.
             self.run("UPDATE users SET name='' WHERE name<>''")
             self.init_growth()
             if not self.get_meta('text_release_v25'): self.set_meta('text_release_v25','1')
+            if not self.get_meta('private_group_settings_v27'): self.set_meta('private_group_settings_v27','1')
         except Exception:
             self.conn.close()
             raise
@@ -334,6 +341,9 @@ def with_home(markup=None):
     return markup
 async def api_call(method, cid, **kwargs):
     global last_delivery
+    if cid<0 and method in ('send_message','edit_message_text','edit_message_reply_markup'):
+        # Last-mile guarantee: even old queued payloads cannot publish group controls.
+        kwargs['reply_markup']=None
     if method in ('send_message','edit_message_text') and 'text' in kwargs and 'entities' not in kwargs:
         kwargs['entities']=time_entities(kwargs['text'])
     async with delivery_lock:
@@ -514,6 +524,7 @@ def update_keyboard(p):
     return buttons([[("📅 Сьогодні",f"open:{p['id']}:0"),("📅 Завтра",f"open:{p['id']}:1")]])
 
 def reminder_keyboard(p,event_ts,ts=None):
+    if 'id' not in p: return None
     now=local_time(now_ts() if ts is None else ts)
     offset=int(local_time(event_ts).date()==(now+timedelta(days=1)).date())
     action=f"open:{p['id']}:{offset}" if 'id' in p else f'g:view:{offset}'
@@ -809,8 +820,7 @@ def group_place(group):
     return {"name":"Будинок","sq":group["sq"]}
 
 def group_graph_keyboard():
-    return buttons([[("📅 Сьогодні","g:view:0"),("📅 Завтра","g:view:1")],
-                    [("⚙️ Налаштування групи","g:settings")]])
+    return None
 
 def group_queue_keyboard(revision):
     rows=[[(sq,f"g:sq:{revision}:{sq}") for sq in SUBQUEUES[i:i+2]] for i in range(0,12,2)]
@@ -818,6 +828,7 @@ def group_queue_keyboard(revision):
 
 def group_settings(group):
     return buttons([[("📍 Змінити підчергу","g:choose"),("⏱ Час попередження","g:timing")],
+      [("📍 Тема надсилання",f"g:topic:{group['revision']}")],
       [("🔕 Вимкнути сповіщення" if group["enabled"] else "🔔 Увімкнути сповіщення",f"g:toggle:{group['revision']}:enabled")],
       [("📅 Показати графік","g:view:0")],[("Додаткові налаштування","g:advanced")]])
 
@@ -830,22 +841,9 @@ def group_advanced_settings(group):
     for field,label in (("updates","Оновлення графіка"),("off_alert","Попереджати про відключення"),
                         ("on_alert","Попереджати про відновлення"),("enabled","Сповіщення в групу")):
         rows.append([(f"{'✅' if group[field] else '🔕'} {label}",f"g:toggle:{revision}:{field}")])
-    rows.extend([[("📍 Надсилати в цю тему чату",f"g:topic:{revision}")],[("📅 Графік","g:view:0")]])
+    rows.extend([[("📍 Тема надсилання",f"g:topic:{revision}")],[("📅 Графік","g:view:0")]])
     return buttons(rows)
 
-async def group_permission(message,user):
-    if not user or user.is_bot or message.sender_chat:
-        return "Відкрийте налаштування від власного акаунта адміністратора, без анонімного режиму."
-    try:
-        own=await bot.get_chat_member(message.chat.id,bot.id)
-        if own.status not in ("administrator","creator"):
-            return "Зробіть бота адміністратором групи, щоб він міг перевіряти права адміністраторів. Потім натисніть потрібну кнопку."
-        member=await bot.get_chat_member(message.chat.id,user.id)
-        if member.status not in ("administrator","creator"):
-            return "Налаштування групи може змінювати лише її адміністратор."
-    except (TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter,TimeoutError):
-        return "Не вдалося перевірити права адміністратора. Спробуйте пізніше."
-    return None
 
 async def group_say(message,text,markup=None,edit=False):
     cid=message.chat.id
@@ -858,50 +856,24 @@ async def group_say(message,text,markup=None,edit=False):
     extra={"message_thread_id":message.message_thread_id} if message.message_thread_id else {}
     return await api_call("send_message",cid,text=text,reply_markup=markup,**extra)
 
-async def show_group_settings(message,edit=False):
-    group=group_subscription(message.chat.id)
-    if not group:
-        return await group_say(message,"🏢 Світло для вашого будинку\nКрок 1 із 2: оберіть підчергу будинку.",group_queue_keyboard(0),edit)
-    if db.get_meta(f"group_setup:{message.chat.id}")=="time":
-        return await show_group_timing(message,group,edit)
-    state="увімкнено" if group["enabled"] else "вимкнено"
-    notices=json.loads(group["notices"])
-    timing=" / ".join(str(n) for n in notices)+" хв" if notices and (group["off_alert"] or group["on_alert"]) else "вимкнені"
-    return await group_say(message,f"🏢 Підчерга {group['sq']}\n🔔 Сповіщення: {state}\n⏱ Попередження: {timing}",group_settings(group),edit)
 
 def group_timing_keyboard(group):
     r=group["revision"]
     return buttons([[(f"За {n} хв",f"g:finish:{r}:{n}") for n in NOTICES],
       [("Тільки оновлення графіка",f"g:finish:{r}:0")],[("← Підчерга","g:choose")]])
 
-async def show_group_timing(message,group,edit=True):
-    return await group_say(message,f"🏢 Підчерга {group['sq']}\nКоли попереджати про відключення та відновлення?\n"
-      "Зміни графіка надходитимуть автоматично.",group_timing_keyboard(group),edit)
 
-async def group_onboarding(cid,is_admin):
-    group=group_subscription(cid)
-    if group and db.get_meta(f"group_setup:{cid}")=="time":
-        text=f"🏢 Підчерга {group['sq']}\nКрок 2 із 2: оберіть час попередження."
-        markup=group_timing_keyboard(group)
-    elif group:
-        text=f"🏢 Сповіщення будинку · підчерга {group['sq']}\nПопередні налаштування збережено."
-        markup=group_settings(group)
-    else:
-        text="🏢 Світло для вашого будинку\nКрок 1 із 2: адміністратор групи обирає підчергу."
-        markup=group_queue_keyboard(0)
-    if not is_admin:
-        text+="\n\nСпочатку надайте боту статус адміністратора, потім оберіть кнопку. Команди вводити не потрібно."
-    key=f"group_welcome:{cid}"
-    card=db.get_meta(key)
-    if card and card.isdigit():
-        try:
-            await api_call("edit_message_text",cid,message_id=int(card),text=text,reply_markup=markup)
-            return
-        except TelegramBadRequest as exc:
-            if "message is not modified" in str(exc).lower(): return
-            if not any(s in str(exc).lower() for s in ("message to edit not found","message can't be edited","message can not be edited")): raise
-    sent=await api_call("send_message",cid,text=text,reply_markup=markup)
-    if isinstance(sent,Message): db.set_meta(key,sent.message_id)
+async def group_onboarding(cid,is_admin,actor=None):
+    # Telegram bots cannot initiate a private chat until the user has started them.
+    # Never compensate by publishing a configuration panel in the group.
+    if not is_admin or not actor or actor.is_bot: return
+    if await private_group_permission(cid,actor.id): return
+    try:
+        await api_call('send_message',actor.id,text=f'🏢 {private_group_name(cid)}\n\nБота підключено. Оберіть підчергу, час і тему надсилання в особистому чаті.',
+                       reply_markup=buttons([[('⚙️ Налаштувати групу',f'gp:{cid}:settings')]]))
+    except (TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter):
+        log.info('Group administrator must open private bot chat before onboarding')
+
 
 def change_group(cid,fields):
     allowed={"sq","notices","enabled","updates","off_alert","on_alert","thread_id"}
@@ -955,12 +927,13 @@ def queue_group_reminders(ts):
 
 def migrate_group(old,new):
     group=group_subscription(old)
-    if not group or old==new: return
+    registry=db.one('SELECT * FROM group_registry WHERE chat_id=?',(old,))
+    if (not group and not registry) or old==new: return
     with db.conn:
-        if group_subscription(new):
+        if group and group_subscription(new):
             db.conn.execute("DELETE FROM group_subscriptions WHERE chat_id=?",(old,))
             db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind LIKE 'group_%' AND status='pending'",(old,))
-        else:
+        elif group:
             db.conn.execute("UPDATE group_subscriptions SET chat_id=? WHERE chat_id=?",(new,old))
             db.conn.execute("UPDATE outbox SET chat_id=? WHERE chat_id=? AND kind LIKE 'group_%'",(new,old))
             for prefix in ("group-reminder:","group-change:"):
@@ -970,98 +943,61 @@ def migrate_group(old,new):
             if setup:
                 db.conn.execute("INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(f"group_setup:{new}",setup))
         db.conn.execute("DELETE FROM meta WHERE key IN (?,?)",(f"group_setup:{old}",f"group_welcome:{old}"))
+        if registry:
+            db.conn.execute('INSERT OR IGNORE INTO group_registry VALUES(?,?,?,?)',(new,registry['title'],registry['is_forum'],registry['active']))
+            db.conn.execute('DELETE FROM group_registry WHERE chat_id=?',(old,))
+        db.conn.execute('INSERT OR IGNORE INTO group_topics SELECT ?,thread_id,title FROM group_topics WHERE chat_id=?',(new,old))
+        db.conn.execute('DELETE FROM group_topics WHERE chat_id=?',(old,))
 
 @dp.message(F.migrate_to_chat_id | F.migrate_from_chat_id)
 async def group_migrated(message:Message):
     if message.migrate_to_chat_id: migrate_group(message.chat.id,message.migrate_to_chat_id)
     elif message.migrate_from_chat_id: migrate_group(message.migrate_from_chat_id,message.chat.id)
 
+@dp.message(F.forum_topic_created | F.forum_topic_edited)
+async def group_topic_event(message:Message):
+    if message.chat.type in ('group','supergroup'): remember_group_topic(message)
+
 async def group_message(message):
-    text=(message.text or "").strip()
-    if not text.startswith("/"): return
+    remember_group_topic(message)
+    text=(message.text or '').strip()
+    if not text.startswith('/'): return
     command=text.split(maxsplit=1)[0]
-    if "@" in command:
-        command,target=command.split("@",1)
+    if '@' in command:
+        command,target=command.split('@',1)
         me=await bot.get_me()
-        if target.lower()!=(me.username or "").lower(): return
+        if target.lower()!=(me.username or '').lower(): return
     command=command.lower()
-    if command in ("/schedule","/status"):
+    if command in ('/schedule','/status'):
         group=group_subscription(message.chat.id)
-        if not group:
-            return await group_say(message,"Адміністратор групи може підключити сповіщення командою /setup.")
-        return await group_say(message,day_text(group_place(group)),group_graph_keyboard())
-    if command not in ("/start","/setup","/settings","/notice","/stop"): return
-    error=await group_permission(message,message.from_user)
-    if error: return await group_say(message,error)
-    if command=="/stop":
-        if group_subscription(message.chat.id): change_group(message.chat.id,{"enabled":0})
-        return await group_say(message,"🔕 Сповіщення в групу вимкнено. Увімкнути можна через /settings.")
-    return await show_group_settings(message)
+        if group: return await group_say(message,day_text(group_place(group)),None)
+        return
+    if command not in ('/start','/setup','/settings','/notice','/stop'): return
+    user=message.from_user
+    if not user or user.is_bot or message.sender_chat: return
+    if await private_group_permission(message.chat.id,user.id): return
+    if command=='/stop' and group_subscription(message.chat.id): change_group(message.chat.id,{'enabled':0})
+    try: await show_private_group_settings(user.id,message.chat.id,checked=True)
+    except (TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter):
+        log.info('Cannot open private group settings for administrator')
+
 
 async def group_callback(cb):
     message=cb.message
-    if not isinstance(message,Message) or message.chat.type not in ("group","supergroup"): return
-    parts=(cb.data or "").split(":")
-    if len(parts)<2 or parts[0]!="g":
-        await cb.answer("Відкрийте /settings у групі.",show_alert=True)
+    if not isinstance(message,Message) or message.chat.type not in ('group','supergroup'): return
+    await strip_legacy_group_buttons(message)
+    error=await private_group_permission(message.chat.id,cb.from_user.id)
+    if error:
+        with contextlib.suppress(TelegramBadRequest): await cb.answer(error,show_alert=True)
         return
-    action=parts[1]
-    if action=="view" and len(parts)==3 and parts[2] in ("0","1"):
-        await cb.answer()
-        group=group_subscription(message.chat.id)
-        if group: await group_say(message,day_text(group_place(group),int(parts[2])),group_graph_keyboard())
-        return
-    # Button visibility never grants authority: check current Telegram roles every time.
-    error=await group_permission(message,cb.from_user)
-    if error: return await cb.answer(error,show_alert=True)
-    await cb.answer()
-    cid=message.chat.id
-    group=group_subscription(cid)
-    if action in ("settings","panel") and len(parts)==2:
-        # A settings panel must not replace a schedule notification in group history.
-        return await show_group_settings(message,action=="panel")
-    if action=="choose" and len(parts)==2:
-        return await group_say(message,"📍 Оберіть підчергу будинку:",group_queue_keyboard(group["revision"] if group else 0),True)
-    if action=="timing" and len(parts)==2 and group:
-        return await show_group_timing(message,group)
-    if action=="advanced" and len(parts)==2 and group:
-        if db.get_meta(f"group_setup:{cid}")=="time": return await show_group_timing(message,group)
-        return await group_say(message,f"⚙️ Детальні налаштування · {group['sq']}",group_advanced_settings(group),True)
-    if len(parts)<3 or not parts[2].isdigit(): return
-    revision=int(parts[2])
-    if revision!=(group["revision"] if group else 0):
-        return await show_group_settings(message,True)
-    if action=="sq" and len(parts)==4 and parts[3] in SUBQUEUES:
-        if group: change_group(cid,{"sq":parts[3]})
-        else:
-            with db.conn:
-                db.conn.execute("INSERT INTO group_subscriptions(chat_id,sq,thread_id,created,enabled) VALUES(?,?,?,?,0)",(cid,parts[3],message.message_thread_id,now_ts()))
-                db.conn.execute("INSERT INTO meta VALUES(?,?)",(f"group_setup:{cid}","time"))
-        if db.get_meta(f"group_setup:{cid}")=="time":
-            return await show_group_timing(message,group_subscription(cid))
-    elif group and action=="finish" and len(parts)==4 and parts[3] in ("0","5","10","30"):
-        n=int(parts[3])
-        fields={"notices":jdump([n] if n else []),"off_alert":int(bool(n)),"on_alert":int(bool(n)),"enabled":1}
-        if not n: fields["updates"]=1
-        change_group(cid,fields)
-        db.run("DELETE FROM meta WHERE key=?",(f"group_setup:{cid}",))
-        group=group_subscription(cid)
-        timing=f"Попереджатиму за {n} хв про можливе відключення та очікуване відновлення." if n else "Надсилатиму тільки оновлення графіка."
-        return await group_say(message,f"✅ Готово! Підчерга {group['sq']}\n{timing}\nГрафік і його зміни відстежуватиму автоматично.",group_settings(group),True)
-    elif group and action=="notice" and len(parts)==4 and parts[3].isdigit() and int(parts[3]) in NOTICES:
-        selected=set(json.loads(group["notices"]))
-        n=int(parts[3])
-        selected.remove(n) if n in selected else selected.add(n)
-        change_group(cid,{"notices":jdump(sorted(selected))})
-    elif group and action=="toggle" and len(parts)==4 and parts[3] in ("enabled","updates","off_alert","on_alert"):
-        change_group(cid,{parts[3]:1-group[parts[3]]})
-    elif group and action=="mode" and len(parts)==4 and parts[3] in ("updates","all"):
-        all_alerts=int(parts[3]=="all")
-        change_group(cid,{"updates":1,"off_alert":all_alerts,"on_alert":all_alerts,"enabled":1,"notices":group["notices"] if json.loads(group["notices"]) else "[10]"})
-    elif group and action=="topic" and len(parts)==3:
-        change_group(cid,{"thread_id":message.message_thread_id})
-    else: return
-    await show_group_settings(message,True)
+    try:
+        await show_private_group_settings(cb.from_user.id,message.chat.id,checked=True)
+        await cb.answer('Налаштування відкрито в особистому чаті з ботом.',show_alert=True)
+    except TelegramForbiddenError:
+        with contextlib.suppress(TelegramBadRequest): await cb.answer('Відкрийте бота в особистому чаті, натисніть «Почати», потім «Налаштування → Мої групи».',show_alert=True)
+    except (TelegramBadRequest,TelegramNetworkError,TelegramServerError,TelegramRetryAfter):
+        with contextlib.suppress(TelegramBadRequest): await cb.answer('Не вдалося відкрити налаштування. Спробуйте через особистий чат із ботом.',show_alert=True)
+
 
 def settings_keyboard(p):
     notices=set(json.loads(p["notices"]))
@@ -1073,7 +1009,7 @@ def settings_keyboard(p):
     return buttons(rows)
 
 def settings_menu():
-    rows=[[("📍 Мої адреси","places")],[("🔔 Сповіщення","alerts")],[("ℹ️ Про бота","about")],[("✍️ Написати відгук","feedback")]]
+    rows=[[("📍 Мої адреси","places")],[("🔔 Сповіщення","alerts")],[("🏢 Мої групи","mygroups")],[("ℹ️ Про бота","about")],[("✍️ Написати відгук","feedback")]]
     if DONATION_URL.startswith(("https://","http://")):
         markup=buttons(rows+[[("← Назад","home")]])
         markup.inline_keyboard.insert(-1,[InlineKeyboardButton(text="💛 Підтримати ініціативу",url=DONATION_URL)])
@@ -1127,7 +1063,7 @@ def stats_text():
 def health_text():
     pending=db.one("SELECT COUNT(*) n FROM outbox WHERE status='pending'")["n"]
     failed=db.one("SELECT COUNT(*) n FROM outbox WHERE status='failed' AND created>?",(now_ts()-86400,))["n"]
-    return (f"🩺 Бот v2.6 · компактні сповіщення\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
+    return (f"🩺 Бот v2.7 · приватні налаштування груп\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
       f"Послідовних помилок сайту: {db.get_meta('site_failures','0')}\n"
       f"Повідомлень у черзі: {pending}\nНевдалих доставок за добу: {failed}\n"
       f"Остання щоденна копія: {db.get_meta('last_backup','ще немає')}\n"
@@ -1237,23 +1173,23 @@ async def growth_loop():
 @dp.my_chat_member()
 @track_growth
 async def membership_changed(event: ChatMemberUpdated):
-    if event.chat.type in ("group","supergroup"):
-        cid=event.chat.id
-        status=event.new_chat_member.status
-        if status in ("left","kicked"):
+    if event.chat.type in ('group','supergroup'):
+        cid=event.chat.id;status=event.new_chat_member.status
+        remember_group(event.chat)
+        if status in ('left','kicked'):
             with db.conn:
-                db.conn.execute("UPDATE group_subscriptions SET blocked=1 WHERE chat_id=?",(cid,))
+                db.conn.execute('UPDATE group_registry SET active=0 WHERE chat_id=?',(cid,))
+                db.conn.execute('UPDATE group_subscriptions SET blocked=1 WHERE chat_id=?',(cid,))
                 db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind LIKE 'group_%' AND status='pending'",(cid,))
-        elif status in ("member","administrator","creator"):
-            db.run("UPDATE group_subscriptions SET blocked=0 WHERE chat_id=?",(cid,))
-            if event.old_chat_member.status in ("left","kicked") or (status in ("administrator","creator") and event.old_chat_member.status not in ("administrator","creator")):
-                with contextlib.suppress(TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter):
-                    await group_onboarding(cid,status in ("administrator","creator"))
+        elif status in ('member','administrator','creator'):
+            db.run('UPDATE group_subscriptions SET blocked=0 WHERE chat_id=?',(cid,))
+            if event.old_chat_member.status in ('left','kicked') or (status in ('administrator','creator') and event.old_chat_member.status not in ('administrator','creator')):
+                await group_onboarding(cid,status in ('administrator','creator'),getattr(event,'from_user',None))
         return
-    if event.chat.type!="private" or not db.growth_state(event.chat.id): return
+    if event.chat.type!='private' or not db.growth_state(event.chat.id): return
     status=event.new_chat_member.status
-    if status in ("kicked","member"):
-        db.run("UPDATE users SET blocked=? WHERE chat_id=?",(int(status=="kicked"),event.chat.id))
+    if status in ('kicked','member'): db.run('UPDATE users SET blocked=? WHERE chat_id=?',(int(status=='kicked'),event.chat.id))
+
 
 async def broadcast_preview(cid,target,text):
     if cid!=ADMIN_ID: return
@@ -1321,6 +1257,7 @@ async def messages(message: Message):
                 db.session(cid,"addqueue",{"name":"Дім"})
                 await say(cid,"👋 Оберіть підчергу для першої адреси «Дім». Пізніше можна перейменувати її та додати інші.",queue_keyboard("sqnew"))
             else: await say(cid,status_text(cid),main_keyboard(cid))
+        elif command=='/groups': await show_my_groups(cid)
         elif command in ("/status","/next","/menu"): await say(cid,status_text(cid),main_keyboard(cid))
         elif command=="/schedule":
             p=db.place(cid)
@@ -1357,6 +1294,7 @@ async def messages(message: Message):
     state=db.session(cid)
     if not state: return await say(cid,"Оберіть дію в меню.",main_keyboard(cid))
     kind,data=state["kind"],state["payload"]
+    if kind=='group_topic_link': return await save_private_topic_link(message,data)
     if kind in ("addname","rename"):
         if not 1<=len(text)<=40: return await say(cid,"Назва має містити 1–40 символів. Наприклад: Дім, Батьки або Робота.")
         if kind=="addname":
@@ -1391,6 +1329,9 @@ async def callbacks(cb: CallbackQuery):
         return
     cid=cb.from_user.id
     db.user(cid,cb.from_user.full_name)
+    state=db.session(cid)
+    if state and state['kind']=='group_topic_link': db.clear_session(cid)
+    if (cb.data or '').startswith('gp:'): return await private_group_callback(cb)
     with contextlib.suppress(TelegramBadRequest,TelegramNetworkError,TelegramRetryAfter): await cb.answer()
     data=cb.data or ""
     parts=data.split(":")
@@ -1405,6 +1346,7 @@ async def callbacks(cb: CallbackQuery):
     else:
         revision=secrets.token_hex(8)
         db.run("INSERT INTO ui_cards VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id,revision=excluded.revision",(cid,cb.message.message_id,revision))
+    if data=='mygroups': return await show_my_groups(cid)
     if action=="open" and len(parts) in (2,3) and parts[1].isdigit() and (len(parts)==2 or parts[2] in ('0','1')):
         p=db.place(cid,int(parts[1]))
         if not p: return await say(cid,"Ця адреса вже недоступна.",main_keyboard(cid))
@@ -1609,6 +1551,264 @@ def remaining_intervals(payload,now=None):
 
 
 
+def remember_group(chat):
+    if chat.type not in ('group','supergroup'): return
+    current=db.one('SELECT * FROM group_registry WHERE chat_id=?',(chat.id,))
+    title=(getattr(chat,'title',None) or (current['title'] if current else '')).strip()[:160]
+    forum=getattr(chat,'is_forum',None)
+    forum=int(bool(forum)) if forum is not None else (current['is_forum'] if current else 0)
+    if not current or current['title']!=title or current['is_forum']!=forum or not current['active']:
+        db.run('INSERT INTO group_registry VALUES(?,?,?,1) ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,is_forum=excluded.is_forum,active=1',(chat.id,title,forum))
+
+
+
+def remember_group_topic(message):
+    remember_group(message.chat)
+    thread=message.message_thread_id
+    if not thread: return
+    created=message.forum_topic_created
+    edited=message.forum_topic_edited
+    name=created.name if created else edited.name if edited and edited.name else None
+    old=db.one('SELECT title FROM group_topics WHERE chat_id=? AND thread_id=?',(message.chat.id,thread))
+    if not old or (name and name!=old['title']):
+        db.run('INSERT INTO group_topics VALUES(?,?,?) ON CONFLICT(chat_id,thread_id) DO UPDATE SET title=excluded.title',
+               (message.chat.id,thread,name or f'Тема #{thread}'))
+
+
+
+async def private_group_permission(gid,uid):
+    if gid>=0 or uid<=0: return 'Налаштування доступні лише адміністратору групи.'
+    known=db.one('SELECT active FROM group_registry WHERE chat_id=?',(gid,))
+    if not known or not known['active']: return 'Група недоступна. Перевірте, чи додано до неї бота.'
+    try:
+        own=await bot.get_chat_member(gid,bot.id)
+        if own.status not in ('administrator','creator'):
+            return 'Надайте боту статус адміністратора групи й повторіть відкриття налаштувань.'
+        member=await bot.get_chat_member(gid,uid)
+        if member.status not in ('administrator','creator'):
+            return 'Налаштування групи може змінювати лише її адміністратор.'
+    except (TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter,TimeoutError):
+        return 'Не вдалося перевірити права адміністратора. Спробуйте пізніше.'
+    return None
+
+
+
+async def sync_group_details(gid):
+    try: remember_group(await bot.get_chat(gid))
+    except (TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter,TimeoutError,AttributeError): pass
+
+
+
+def private_group_markup(markup,gid):
+    result=markup.model_copy(deep=True)
+    for row in result.inline_keyboard:
+        for button in row:
+            if button.callback_data and button.callback_data.startswith('g:'):
+                button.callback_data=f'gp:{gid}:'+button.callback_data[2:]
+    return result
+
+
+
+def private_group_name(gid):
+    entry=db.one('SELECT title FROM group_registry WHERE chat_id=?',(gid,))
+    return entry['title'] if entry and entry['title'] else f'Група {gid}'
+
+
+
+def topic_name(gid,thread):
+    if not thread or thread==1: return 'General'
+    entry=db.one('SELECT title FROM group_topics WHERE chat_id=? AND thread_id=?',(gid,thread))
+    return entry['title'] if entry else f'Тема #{thread}'
+
+
+
+async def show_my_groups(cid):
+    if cid<=0: return
+    candidates=db.all('SELECT * FROM group_registry WHERE active=1 ORDER BY title,chat_id')
+    allowed=[]
+    # Bounded batches avoid both serial delays and a burst across every registered group.
+    for start in range(0,len(candidates),4):
+        batch=candidates[start:start+4]
+        results=await asyncio.gather(*(private_group_permission(row['chat_id'],cid) for row in batch))
+        for row,error in zip(batch,results):
+            if error is None:
+                await sync_group_details(row['chat_id'])
+                allowed.append(row['chat_id'])
+    rows=[[(private_group_name(gid)[:50],f'gp:{gid}:settings')] for gid in allowed]
+    rows.append([('← Назад','settings')])
+    text='🏢 Мої групи\n\nОберіть групу. Налаштування бачите лише ви в цьому особистому чаті.' if allowed else '🏢 Мої групи\n\nПоки немає доступних груп. Додайте бота до потрібної групи й надайте йому статус адміністратора. Потім відкрийте цей розділ знову.'
+    return await say(cid,text,buttons(rows))
+
+
+
+async def show_private_group_settings(cid,gid,checked=False):
+    if cid<=0: return
+    if not checked:
+        error=await private_group_permission(gid,cid)
+        if error: return await say(cid,error,buttons([[('🏢 Мої групи','mygroups')]]))
+    await hide_known_group_panel(gid)
+    group=group_subscription(gid)
+    title=private_group_name(gid)
+    if not group:
+        return await say(cid,f'🏢 {title}\n\nКрок 1: оберіть підчергу будинку.',private_group_markup(group_queue_keyboard(0),gid))
+    stage=db.get_meta(f'group_setup:{gid}')
+    if stage=='time': return await show_private_group_timing(cid,gid,group)
+    if stage=='topic': return await show_private_group_topics(cid,gid,group)
+    state='увімкнено' if group['enabled'] else 'вимкнено'
+    notices=json.loads(group['notices'])
+    timing=' / '.join(str(n) for n in notices)+' хв' if notices and (group['off_alert'] or group['on_alert']) else 'вимкнені'
+    text=f"🏢 {title}\nПідчерга {group['sq']}\n\n🔔 Сповіщення: {state}\n⏱ Попередження: {timing}\n📍 Тема: {topic_name(gid,group['thread_id'])}\n\nУ групу надходить лише текст, без кнопок налаштувань."
+    return await say(cid,text,private_group_markup(group_settings(group),gid))
+
+
+
+async def show_private_group_timing(cid,gid,group):
+    return await say(cid,f"🏢 {private_group_name(gid)}\nПідчерга {group['sq']}\n\nКоли попереджати про відключення та відновлення?",
+                     private_group_markup(group_timing_keyboard(group),gid))
+
+
+
+async def show_private_group_topics(cid,gid,group):
+    revision=group['revision']
+    current=group['thread_id'] or 0
+    known={r['thread_id']:r['title'] for r in db.all('SELECT * FROM group_topics WHERE chat_id=? ORDER BY thread_id',(gid,))}
+    if current: known.setdefault(current,topic_name(gid,current))
+    rows=[[(('✓ ' if current in (0,1) else '')+'General',f'gp:{gid}:settopic:{revision}:0')]]
+    rows.extend([(('✓ ' if thread==current else '')+name[:45],f'gp:{gid}:settopic:{revision}:{thread}')] for thread,name in known.items() if thread not in (0,1))
+    rows.extend([[('🔗 Вказати посилання на тему',f'gp:{gid}:linktopic:{revision}')],[('← Назад',f'gp:{gid}:settings')]])
+    return await say(cid,f'🏢 {private_group_name(gid)}\n\nКуди надсилати сповіщення?\n\nЯкщо потрібної теми немає у списку, можна надіслати посилання на неї.',buttons(rows))
+
+
+
+async def strip_legacy_group_buttons(message):
+    if not isinstance(message,Message) or message.chat.type not in ('group','supergroup'): return
+    if not message.from_user or message.from_user.id!=bot.id: return
+    with contextlib.suppress(TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter):
+        await api_call('edit_message_reply_markup',message.chat.id,message_id=message.message_id,reply_markup=None)
+
+async def hide_known_group_panel(gid):
+    card=db.get_meta(f'group_welcome:{gid}')
+    if not card or not card.isdigit() or db.get_meta(f'group_panel_hidden:{gid}')==card: return
+    try:
+        await api_call('edit_message_reply_markup',gid,message_id=int(card),reply_markup=None)
+    except (TelegramBadRequest,TelegramForbiddenError):
+        pass
+    except (TelegramNetworkError,TelegramServerError,TelegramRetryAfter): return
+    db.set_meta(f'group_panel_hidden:{gid}',card)
+
+async def hide_legacy_group_panels():
+    for row in db.all('SELECT chat_id FROM group_registry WHERE active=1'):
+        await hide_known_group_panel(row['chat_id'])
+
+
+
+async def private_group_callback(cb):
+    if not isinstance(cb.message,Message) or cb.message.chat.type!='private' or cb.message.chat.id!=cb.from_user.id: return
+    parts=(cb.data or '').split(':')
+    if len(parts)<3 or parts[0]!='gp' or not parts[1].startswith('-') or not parts[1][1:].isdigit(): return
+    gid=int(parts[1]);cid=cb.from_user.id;action=parts[2]
+    error=await private_group_permission(gid,cid)
+    if error: return await cb.answer(error,show_alert=True)
+    await cb.answer()
+    db.run('INSERT INTO ui_cards VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id,revision=excluded.revision',
+           (cid,cb.message.message_id,secrets.token_hex(8)))
+    group=group_subscription(gid)
+    if action in ('settings','panel') and len(parts)==3:
+        await sync_group_details(gid)
+        return await show_private_group_settings(cid,gid,checked=True)
+    if action=='choose' and len(parts)==3:
+        return await say(cid,f'🏢 {private_group_name(gid)}\n\nОберіть підчергу.',private_group_markup(group_queue_keyboard(group['revision'] if group else 0),gid))
+    if group and action=='timing' and len(parts)==3: return await show_private_group_timing(cid,gid,group)
+    if group and action=='advanced' and len(parts)==3:
+        if db.get_meta(f'group_setup:{gid}'): return await show_private_group_settings(cid,gid,checked=True)
+        return await say(cid,f"🏢 {private_group_name(gid)}\nДетальні налаштування · {group['sq']}",private_group_markup(group_advanced_settings(group),gid))
+    if group and action=='view' and len(parts)==4 and parts[3] in ('0','1'):
+        rows=[[('📅 Сьогодні',f'gp:{gid}:view:0'),('📅 Завтра',f'gp:{gid}:view:1')],[('← Налаштування групи',f'gp:{gid}:settings')]]
+        return await say(cid,day_text(group_place(group),int(parts[3])),buttons(rows))
+    if len(parts)<4 or not parts[3].isdigit(): return
+    revision=int(parts[3])
+    if revision!=(group['revision'] if group else 0): return await show_private_group_settings(cid,gid,checked=True)
+    if group and db.get_meta(f'group_setup:{gid}')=='time' and action in ('topic','settopic','linktopic'):
+        return await show_private_group_timing(cid,gid,group)
+    if action=='sq' and len(parts)==5 and parts[4] in SUBQUEUES:
+        if group: change_group(gid,{'sq':parts[4]})
+        else:
+            with db.conn:
+                db.conn.execute('INSERT INTO group_subscriptions(chat_id,sq,created,enabled) VALUES(?,?,?,0)',(gid,parts[4],now_ts()))
+                db.conn.execute('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(f'group_setup:{gid}','time'))
+    elif group and action=='finish' and len(parts)==5 and parts[4] in ('0','5','10','30'):
+        n=int(parts[4]);stage=db.get_meta(f'group_setup:{gid}')
+        registry=db.one('SELECT is_forum FROM group_registry WHERE chat_id=?',(gid,))
+        needs_topic=bool(stage=='time' and registry and registry['is_forum'])
+        fields={'notices':jdump([n] if n else []),'off_alert':int(bool(n)),'on_alert':int(bool(n)),'enabled':0 if needs_topic else 1}
+        if not n: fields['updates']=1
+        change_group(gid,fields)
+        if needs_topic: db.set_meta(f'group_setup:{gid}','topic')
+        else: db.run('DELETE FROM meta WHERE key=?',(f'group_setup:{gid}',))
+    elif group and action=='notice' and len(parts)==5 and parts[4].isdigit() and int(parts[4]) in NOTICES:
+        values=set(json.loads(group['notices']));n=int(parts[4])
+        values.remove(n) if n in values else values.add(n)
+        change_group(gid,{'notices':jdump(sorted(values))})
+    elif group and action=='toggle' and len(parts)==5 and parts[4] in ('enabled','updates','off_alert','on_alert'):
+        if db.get_meta(f'group_setup:{gid}'): return await show_private_group_settings(cid,gid,checked=True)
+        change_group(gid,{parts[4]:1-group[parts[4]]})
+    elif group and action=='mode' and len(parts)==5 and parts[4] in ('updates','all'):
+        if db.get_meta(f'group_setup:{gid}'): return await show_private_group_settings(cid,gid,checked=True)
+        enabled=int(parts[4]=='all')
+        change_group(gid,{'updates':1,'off_alert':enabled,'on_alert':enabled,'enabled':1,'notices':group['notices'] if json.loads(group['notices']) else '[10]'})
+    elif group and action=='topic' and len(parts)==4: return await show_private_group_topics(cid,gid,group)
+    elif group and action=='settopic' and len(parts)==5 and parts[4].isdigit():
+        thread=int(parts[4])
+        known=not thread or thread==group['thread_id'] or db.one('SELECT thread_id FROM group_topics WHERE chat_id=? AND thread_id=?',(gid,thread))
+        if not known: return await show_private_group_topics(cid,gid,group)
+        fields={'thread_id':thread or None}
+        if db.get_meta(f'group_setup:{gid}')=='topic': fields['enabled']=1
+        change_group(gid,fields)
+        db.run('DELETE FROM meta WHERE key=?',(f'group_setup:{gid}',))
+    elif group and action=='linktopic' and len(parts)==4:
+        db.session(cid,'group_topic_link',{'gid':gid,'revision':group['revision']})
+        return await say(cid,'Скопіюйте посилання на потрібну тему в Telegram і надішліть сюди одним повідомленням.\n\nПосилання має вести до цієї самої групи. Скасувати: /cancel.',buttons([[('← Назад',f'gp:{gid}:settings')]]))
+    else: return
+    return await show_private_group_settings(cid,gid,checked=True)
+
+
+
+async def save_private_topic_link(message,data):
+    cid=message.chat.id;gid=data.get('gid')
+    if not isinstance(gid,int): return
+    error=await private_group_permission(gid,cid)
+    if error: return await say(cid,error)
+    group=group_subscription(gid)
+    if not group or group['revision']!=data.get('revision'):
+        db.clear_session(cid)
+        return await show_private_group_settings(cid,gid,checked=True)
+    parsed=urlparse(message.text.strip())
+    segments=parsed.path.strip('/').split('/')
+    if parsed.scheme!='https' or parsed.netloc.lower() not in ('t.me','www.t.me'):
+        return await say(cid,'Надішліть посилання на тему Telegram, що починається з https://t.me/.')
+    thread=None
+    if len(segments) in (3,4) and segments[0]=='c' and segments[1].isdigit() and all(v.isdigit() for v in segments[2:]):
+        if int('-100'+segments[1])!=gid: return await say(cid,'Це посилання на іншу групу. Надішліть посилання на тему обраної групи.')
+        thread=int(segments[2])
+    elif len(segments) in (2,3) and all(v.isdigit() for v in segments[1:]):
+        try: chat=await bot.get_chat(gid)
+        except (TelegramBadRequest,TelegramForbiddenError,TelegramNetworkError,TelegramServerError,TelegramRetryAfter):
+            return await say(cid,'Не вдалося перевірити групу. Спробуйте пізніше.')
+        if segments[0].lower()!=(getattr(chat,'username',None) or '').lower(): return await say(cid,'Це посилання на іншу групу.')
+        thread=int(segments[1])
+    explicit=parse_qs(parsed.query).get('thread')
+    if explicit and explicit[0].isdigit() and thread is not None: thread=int(explicit[0])
+    if thread is None or not 0<thread<2**31: return await say(cid,'Не вдалося визначити тему. Скопіюйте саме посилання на тему Telegram.')
+    db.run('INSERT OR IGNORE INTO group_topics VALUES(?,?,?)',(gid,thread,topic_name(gid,thread)))
+    fields={'thread_id':None if thread==1 else thread}
+    if db.get_meta(f'group_setup:{gid}')=='topic': fields['enabled']=1
+    change_group(gid,fields)
+    db.run('DELETE FROM meta WHERE key=?',(f'group_setup:{gid}',))
+    db.clear_session(cid)
+    return await show_private_group_settings(cid,gid,checked=True)
+
+
+
 async def main():
     global db,bot
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -1627,8 +1827,8 @@ async def main():
             await bot.set_my_commands([BotCommand(command=c,description=d) for c,d in [
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
-        tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop)]
-        log.info("Light bot v2.6 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop,hide_legacy_group_panels)]
+        log.info("Light bot v2.7 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
@@ -1638,6 +1838,7 @@ async def main():
 
 if __name__=="__main__":
     asyncio.run(main())
+
 
 
 
