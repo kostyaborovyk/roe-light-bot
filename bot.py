@@ -1,4 +1,4 @@
-"""ROE light bot v2.7: group controls stay in private chats. Credentials come from environment."""
+"""ROE light bot v2.8: menu replies arrive as new messages. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -360,15 +360,8 @@ async def deliver_ui(cid,text,markup,revision):
     card=db.one("SELECT * FROM ui_cards WHERE chat_id=?",(cid,))
     if not card or card["revision"]!=revision:
         return None
-    if card["message_id"]:
-        try:
-            return await api_call("edit_message_text",cid,message_id=card["message_id"],text=text,reply_markup=markup)
-        except TelegramBadRequest as exc:
-            message=str(exc).lower()
-            if "message is not modified" in message:
-                return None
-            if not any(x in message for x in ("message to edit not found","message can't be edited","message can not be edited","there is no text")):
-                raise
+    # Send at the bottom even when the user clicked an older menu card.
+    # Keep revision checks so a delayed retry cannot revive an outdated menu.
     result=await api_call("send_message",cid,text=text,reply_markup=markup)
     message_id=getattr(result,"message_id",None)
     if isinstance(message_id,int):
@@ -1063,7 +1056,7 @@ def stats_text():
 def health_text():
     pending=db.one("SELECT COUNT(*) n FROM outbox WHERE status='pending'")["n"]
     failed=db.one("SELECT COUNT(*) n FROM outbox WHERE status='failed' AND created>?",(now_ts()-86400,))["n"]
-    return (f"🩺 Бот v2.7 · приватні налаштування груп\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
+    return (f"🩺 Бот v2.8 · нові відповіді меню\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
       f"Послідовних помилок сайту: {db.get_meta('site_failures','0')}\n"
       f"Повідомлень у черзі: {pending}\nНевдалих доставок за добу: {failed}\n"
       f"Остання щоденна копія: {db.get_meta('last_backup','ще немає')}\n"
@@ -1828,7 +1821,7 @@ async def main():
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
         tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop,hide_legacy_group_panels)]
-        log.info("Light bot v2.7 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        log.info("Light bot v2.8 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
@@ -1838,6 +1831,7 @@ async def main():
 
 if __name__=="__main__":
     asyncio.run(main())
+
 
 
 
