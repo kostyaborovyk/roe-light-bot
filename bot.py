@@ -1,4 +1,4 @@
-"""ROE light bot v2.9: on-demand community light reports. Credentials come from environment."""
+"""ROE light bot v3.0: optional buildings, quiet nights and clear alerts. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -12,10 +12,11 @@ import secrets
 import shutil
 import sqlite3
 import time
+import unicodedata
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urljoin
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -54,7 +55,7 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
-        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('community_light_v29'):
+        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('address_night_v30'):
             self.backup()  # Preserve all existing data before adding community-report tables.
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
@@ -65,6 +66,12 @@ class Store:
           notices TEXT NOT NULL DEFAULT '[10]',enabled INTEGER NOT NULL DEFAULT 1,
           updates INTEGER NOT NULL DEFAULT 1,off_alert INTEGER NOT NULL DEFAULT 1,on_alert INTEGER NOT NULL DEFAULT 1);
         CREATE INDEX IF NOT EXISTS places_chat ON places(chat_id);
+        CREATE TABLE IF NOT EXISTS place_addresses(place_id INTEGER PRIMARY KEY REFERENCES places(id) ON DELETE CASCADE,
+          settlement TEXT NOT NULL,street TEXT NOT NULL,house TEXT NOT NULL,source_url TEXT NOT NULL,
+          source_note TEXT NOT NULL,confirmed INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS address_catalog(id TEXT PRIMARY KEY,scope TEXT NOT NULL,community TEXT NOT NULL,
+          settlements TEXT NOT NULL,details TEXT NOT NULL,sq TEXT NOT NULL,source_url TEXT NOT NULL,page INTEGER NOT NULL,
+          town_search TEXT NOT NULL,street_search TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS schedules(sq TEXT PRIMARY KEY,payload TEXT NOT NULL,fetched INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id INTEGER NOT NULL,kind TEXT NOT NULL,
           payload TEXT NOT NULL,dedupe TEXT NOT NULL UNIQUE,place_id INTEGER,event_ts INTEGER,notice INTEGER,
@@ -103,10 +110,36 @@ class Store:
             if not self.get_meta('text_release_v25'): self.set_meta('text_release_v25','1')
             if not self.get_meta('private_group_settings_v27'): self.set_meta('private_group_settings_v27','1')
             if not self.get_meta('community_light_v29'): self.set_meta('community_light_v29','1')
+            if not self.get_meta('address_night_v30'): self.set_meta('address_night_v30','1')
+            self.import_address_catalog()
         except Exception:
             self.conn.close()
             raise
     def all(self, sql, params=()): return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+    def import_address_catalog(self):
+        path=Path(__file__).with_name('address_catalog.json')
+        try:
+            if not path.is_file() or path.stat().st_size>8*1024*1024: return
+            raw=path.read_bytes();digest=hashlib.sha256(raw).hexdigest()
+            if self.get_meta('address_catalog_hash')==digest: return
+            data=json.loads(raw)
+            entries=data['entries']
+            if data.get('version')!=1 or not 10<=len(entries)<=10000: raise ValueError('Invalid address catalog')
+            rows=[]
+            for r in entries:
+                if r['sq'] not in SUBQUEUES or r['scope'] not in ('city','region') or not valid_address_source(r['source']):
+                    raise ValueError('Invalid address entry')
+                if not re.fullmatch('[0-9a-f]{16}',r['id']) or len(r['details'])>12000 or len(r['settlements'])>2000:
+                    raise ValueError('Oversized address entry')
+                rows.append((r['id'],r['scope'],r['community'],r['settlements'],r['details'],r['sq'],r['source'],int(r['page']),
+                             address_normalize(r['settlements']),address_normalize(r['details'])))
+            with self.conn:
+                self.conn.execute('DELETE FROM address_catalog')
+                self.conn.executemany('INSERT INTO address_catalog VALUES(?,?,?,?,?,?,?,?,?,?)',rows)
+                for key,value in (('address_catalog_hash',digest),('address_catalog_date',data['updated']),('address_catalog_sources',jdump(data['sources']))):
+                    self.conn.execute('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
+        except (OSError,ValueError,KeyError,TypeError,sqlite3.Error):
+            log.exception('Address catalog import failed; previous directory preserved')
     def one(self, sql, params=()):
         r = self.conn.execute(sql, params).fetchone()
         return dict(r) if r else None
@@ -275,6 +308,8 @@ def parse_schedules(html):
                     if any(v.startswith("24:") and v != "24:00" for pair in pairs for v in pair):
                         raise ValueError("Invalid midnight time")
                     if pairs: out[sq]["days"].setdefault(day, []).extend(pairs)
+                    elif re.search(r'(?:графік|дані|інформація)\s+(?:поки\s+)?(?:відсутн|недоступн)|немає\s+(?:даних|графіка|інформації)|відсутні\s+дані|не\s+опублікован|не\s+оприлюднен',text,re.I):
+                        out[sq]['pending'].append(day)
                     elif re.search(r"немає|відсутні|не\s+плану|без\s+відключ", text, re.I):
                         out[sq]["days"].setdefault(day, [])
                     elif not text.strip() or text.strip() in ("-", "—", "–") or re.search(r"очіку|уточню|буде\s+опублі|буде\s+оприлюд", text, re.I):
@@ -355,6 +390,7 @@ async def api_call(method, cid, **kwargs):
         spacing=3.1 if cid<0 else 1.05
         delay = max(0, .10-(time.monotonic()-last_delivery), spacing-(time.monotonic()-chat_delivery.get(cid,-100)))
         if delay: await asyncio.sleep(delay)
+        if method in ('send_message','send_document') and quiet_hours(): kwargs['disable_notification']=True
         try: return await getattr(bot, method)(chat_id=cid, **kwargs)
         finally:
             last_delivery = time.monotonic()
@@ -405,7 +441,7 @@ def report_summary(sq,period=None):
     order=(1,0) if period['kind']=='off' else (0,1)
     for value in order:
         count=stats.get(value,{}).get('n',0)
-        noun='людина' if count%10==1 and count%100!=11 else 'люди' if count%10 in (2,3,4) and count%100 not in (12,13,14) else 'людей'
+        noun='людина' if count%10==1 and count%100!=11 else 'людини' if count%10 in (2,3,4) and count%100 not in (12,13,14) else 'людей'
         lines.append(f"{'🟢 Світло є' if value else '🔴 Світла немає'} — {count} {noun}")
     if period['kind']=='unknown': lines.append('\nВідповіді за останню годину.')
     else: lines.append(f"\nВідповіді за поточний період, із {light_clock(period['start'])}.")
@@ -551,7 +587,7 @@ def status_text(cid):
     payload,fetched=db.schedule(p['sq'])
     now=local_time()
     day=now.strftime('%d.%m.%Y')
-    blocks=[f"🏠 {p['name']} · {p['sq']}"]
+    blocks=[place_heading(p)]
     if not fetched or now_ts()-fetched>STALE_SECONDS:
         blocks[0]+='\n⚪ Графік поки недоступний'
     else:
@@ -611,7 +647,7 @@ def day_lines(payload,day):
 def day_text(p,offset=0):
     day=(local_time()+timedelta(days=offset)).strftime('%d.%m.%Y')
     payload,fetched=db.schedule(p['sq'])
-    blocks=[f"🏠 {p['name']} · {p['sq']}"]
+    blocks=[place_heading(p)]
     if not fetched or now_ts()-fetched>STALE_SECONDS: blocks.append('⚪ Графік поки недоступний')
     else: blocks.append('\n'.join(day_lines(payload,day)))
     marker=source_update()
@@ -638,7 +674,8 @@ def full_graph(p,payload,marker,new_day=False,previous=None):
     elif not has_hours: heading='🟢 Оновився графік'
     elif previous is not None and not any(datetime.strptime(d,'%d.%m.%Y').date()>=today for d in previous['days']): heading='📅 З’явився графік'
     else: heading='🔄 Оновився графік'
-    blocks=[f"{heading}\n🏠 {p['name']} · {p['sq']}"]
+    if not new_day and previous is not None: heading=graph_update_heading(payload,previous,days)
+    blocks=[heading+'\n'+place_heading(p)]
     for day in days:
         lines=day_lines(payload,day)
         if payload['days'].get(day):
@@ -647,7 +684,9 @@ def full_graph(p,payload,marker,new_day=False,previous=None):
             lines=[f'{lines[0]} · {duration_text(total)}']+lines[1:-1]
         blocks.append('\n'.join(lines))
     if fold_today: blocks.append('Сьогодні відключень за графіком більше немає.')
-    if not known: blocks.append('Години відключень на сайті поки не вказані.\nПовідомлю, коли з’явиться графік.')
+    removed=bool(previous and any(d in previous['days'] and d not in payload['days'] for d in days))
+    if removed: blocks.append('На сайті раніше опубліковані години замінено на очікування графіка.\nЦе не означає скасування відключень. Повідомлю, коли з’являться нові дані.')
+    elif not known: blocks.append('Години відключень на сайті поки не вказані.\nПовідомлю, коли з’явиться графік.')
     if marker: blocks.append(source_update(marker))
     return '\n\n'.join(blocks)[:3900]
 
@@ -782,18 +821,18 @@ def reminder_text(p,event_ts,kind,ts=None):
     now=local_time(ts)
     event=local_time(event_ts)
     remaining=duration_text(event_ts-ts)
-    place=f"🏠 {p['name']} · {p['sq']}"
+    place=place_heading(p)
     if kind=='on':
-        clock=f'О {event:%H:%M}' if event.date()==now.date() else event_label(event,now).capitalize()
-        return f'🟢 Очікується відновлення\n{place}\n\n{clock} · через {remaining}\nЗа графіком Рівнеобленерго.'
+        clock=f'о {event:%H:%M}' if event.date()==now.date() else event_label(event,now)
+        return f'🟢 Очікується відновлення\n{place}\n\nЗа графіком — {clock}, через {remaining}.'
     payload,_=db.schedule(p['sq'])
     end=next((b for a,b in intervals_for(payload) if int(a.timestamp())==event_ts),None)
     start=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
-    details=[f'Початок: {start}']
+    details=[f'Початок за графіком: {start}']
     if end:
         finish=f'{end:%H:%M}' if end.date()==now.date() else event_label(end,now)
-        details.extend([f'Очікуване відновлення: {finish}',f'Тривалість: {duration_text(end.timestamp()-event_ts)}'])
-    return f'🔴 За {remaining} — можливе відключення\n{place}\n\n'+'\n'.join(details)+'\n\nЗа графіком Рівнеобленерго.'
+        details=[f'За графіком: {start}–{finish}',f'Тривалість — {duration_text(end.timestamp()-event_ts)}.']
+    return f'🔴 За {remaining} — можливе відключення\n{place}\n\n'+'\n'.join(details)+'\n\nЗа даними Рівнеобленерго.'
 
 
 def queue_reminders(ts=None):
@@ -930,6 +969,7 @@ async def maintenance_loop():
             if db.get_meta("last_backup")!=date:
                 db.backup()
                 db.set_meta("last_backup",date)
+            await check_address_sources()
             cutoff=now_ts()-14*86400
             db.run("DELETE FROM outbox WHERE status<>'pending' AND created<?",(cutoff,))
             db.run("DELETE FROM reports WHERE created<?",(now_ts()-REPORT_TTL,))
@@ -1170,9 +1210,14 @@ async def show_places(cid):
     if len(places)<MAX_PLACES: rows.append([("➕ Додати адресу","add")])
     if selected:
         rows.extend([[("✏️ Назва",f"rename:{selected['id']}"),("🔁 Підчерга",f"change:{selected['id']}")],
+                     [("📍 Додати / змінити будинок",f"addr:begin:{selected['id']}")],
                      [("🗑 Видалити адресу",f"removeask:{selected['id']}")]])
+        if db.one('SELECT place_id FROM place_addresses WHERE place_id=?',(selected['id'],)):
+            rows.append([('Прибрати прив’язку до будинку',f"addr:unlink:{selected['id']}")])
     rows.append([("← Назад","settings")])
-    await say(cid,f"📍 Мої адреси · {len(places)}/{MAX_PLACES}",buttons(rows))
+    text=f"📍 Мої адреси · {len(places)}/{MAX_PLACES}"
+    if selected: text+='\n\n'+place_heading(selected)
+    await say(cid,text,buttons(rows))
 
 def queue_keyboard(prefix):
     rows=[[(sq,f"{prefix}:{sq}") for sq in SUBQUEUES[i:i+2]] for i in range(0,12,2)]
@@ -1201,7 +1246,7 @@ def stats_text():
 def health_text():
     pending=db.one("SELECT COUNT(*) n FROM outbox WHERE status='pending'")["n"]
     failed=db.one("SELECT COUNT(*) n FROM outbox WHERE status='failed' AND created>?",(now_ts()-86400,))["n"]
-    return (f"🩺 Бот v2.9 · повідомлення про світло\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
+    return (f"🩺 Бот v3.0 · будинки й тихі ночі\nТихий режим: 23:00–07:00 · Київ\nДовідник адрес: {db.get_meta('address_catalog_date','не завантажено')}\nОстання перевірка: {stamp(int(db.get_meta('last_good','0')))}\n"
       f"Послідовних помилок сайту: {db.get_meta('site_failures','0')}\n"
       f"Повідомлень у черзі: {pending}\nНевдалих доставок за добу: {failed}\n"
       f"Остання щоденна копія: {db.get_meta('last_backup','ще немає')}\n"
@@ -1214,8 +1259,8 @@ async def show_about(cid):
     rows.extend([[InlineKeyboardButton(text="✍️ Написати відгук",callback_data="feedback")],
                  [InlineKeyboardButton(text="⬅️ Головне меню",callback_data="home")]])
     await say(cid,f"💡 {BOT_NAME}\n\n{ABOUT}\n\n"
-      "🏠 Точну адресу та номер телефону вводити не потрібно — достатньо обрати підчергу. «Дім» чи «Робота» — лише зручні підписи, які ви придумуєте самі.\n\n"
-      "🔔 Бот запам’ятовує підчерги, підписи й налаштування сповіщень. Telegram ID — службовий номер, за яким бот надсилає вам повідомлення. Це не номер телефону й не доступ до вашого акаунта чи приватного листування.\n\n"
+      "🏠 Можна обрати лише підчергу або добровільно додати населений пункт, вулицю й будинок. Номер квартири та телефон не потрібні. «Дім» чи «Робота» — ваші зручні підписи.\n\n"
+      "🔔 Бот запам’ятовує підчерги, підписи, налаштування та будинок, якщо ви самі його додали. Адреса не публікується у зведенні голосів. Telegram ID — службовий номер для надсилання повідомлень, не номер телефону й не доступ до акаунта або приватного листування. Із 23:00 до 07:00 за Києвом повідомлення надходять без звуку.\n\n"
       "💡 Повідомлення «світло є / немає» показуємо у зведенні без імен. Графіки беремо з сайту Рівнеобленерго; фактичне світло може відрізнятися від графіка.\n\n"
       "💛 Соціальна ініціатива. Підтримка добровільна.\n\n"
       "Прибрати збережені налаштування та інші ваші дані з робочої бази можна командою /delete_me. Резервні копії оновлюються; старі зберігаються до 14 днів.",InlineKeyboardMarkup(inline_keyboard=rows))
@@ -1396,8 +1441,7 @@ async def messages(message: Message):
                 return await show_light(cid,match[1].replace('-','.'),match[2]=='ask')
             db.run("UPDATE users SET subscribed=1 WHERE chat_id=?",(cid,))
             if not db.places(cid):
-                db.session(cid,"addqueue",{"name":"Дім"})
-                await say(cid,"👋 Оберіть підчергу для першої адреси «Дім». Пізніше можна перейменувати її та додати інші.",queue_keyboard("sqnew"))
+                await place_method(cid,{'name':'Дім'})
             else: await say(cid,status_text(cid),main_keyboard(cid))
         elif command=='/groups': await show_my_groups(cid)
         elif command in ("/status","/next","/menu"): await say(cid,status_text(cid),main_keyboard(cid))
@@ -1436,12 +1480,12 @@ async def messages(message: Message):
     state=db.session(cid)
     if not state: return await say(cid,"Оберіть дію в меню.",main_keyboard(cid))
     kind,data=state["kind"],state["payload"]
+    if kind.startswith('address_'): return await address_input(message,state)
     if kind=='group_topic_link': return await save_private_topic_link(message,data)
     if kind in ("addname","rename"):
         if not 1<=len(text)<=40: return await say(cid,"Назва має містити 1–40 символів. Наприклад: Дім, Батьки або Робота.")
         if kind=="addname":
-            db.session(cid,"addqueue",{"name":text})
-            await say(cid,f"Оберіть підчергу для «{text}».",queue_keyboard("sqnew"))
+            await place_method(cid,{'name':text})
         else:
             if db.place(cid,data["pid"]):
                 db.run("UPDATE places SET name=? WHERE id=? AND chat_id=?",(text,data["pid"],cid))
@@ -1490,6 +1534,7 @@ async def callbacks(cb: CallbackQuery):
         db.run("INSERT INTO ui_cards VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET message_id=excluded.message_id,revision=excluded.revision",(cid,cb.message.message_id,revision))
     if data=='mygroups': return await show_my_groups(cid)
     if action=='light': return await light_callback(cid,parts)
+    if action=='addr': return await address_callback(cid,parts)
     if action=="open" and len(parts) in (2,3) and parts[1].isdigit() and (len(parts)==2 or parts[2] in ('0','1')):
         p=db.place(cid,int(parts[1]))
         if not p: return await say(cid,"Ця адреса вже недоступна.",main_keyboard(cid))
@@ -1572,6 +1617,7 @@ async def callbacks(cb: CallbackQuery):
             return await say(cid,"Напишіть нову назву, до 40 символів. Скасувати: /cancel.")
         if action=="change": return await say(cid,f"Нова підчерга для «{p['name']}»:",queue_keyboard(f"sqchange:{pid}"))
         if action=="sqchange" and len(parts)==3 and parts[2] in SUBQUEUES:
+            if p['sq']!=parts[2]: db.run('DELETE FROM place_addresses WHERE place_id=?',(pid,))
             db.run("UPDATE places SET sq=? WHERE id=? AND chat_id=?",(parts[2],pid,cid))
             db.run("UPDATE outbox SET status='cancelled' WHERE place_id=? AND status='pending'",(pid,))
             return await say(cid,status_text(cid),main_keyboard(cid))
@@ -1632,6 +1678,7 @@ async def callbacks(cb: CallbackQuery):
     if action=="sq" and len(parts)==2 and parts[1] in SUBQUEUES:
         p=db.place(cid)
         if p:
+            if p['sq']!=parts[1]: db.run('DELETE FROM place_addresses WHERE place_id=?',(p['id'],))
             db.run("UPDATE places SET sq=? WHERE id=?",(parts[1],p["id"]))
             db.run("UPDATE outbox SET status='cancelled' WHERE place_id=? AND status='pending'",(p["id"],))
         else: db.add_place(cid,"Дім",parts[1])
@@ -1664,7 +1711,7 @@ def time_entities(text):
     offset=0
     for line in text.splitlines(keepends=True):
         stripped=line.lstrip()
-        allowed=stripped.startswith(('🔴','🟢','Початок:','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
+        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
         if any(word in stripped.lower() for word in ('оновився графік','з’явився графік','графік очікується')): allowed=False
         if allowed:
             for match in pattern.finditer(line):
@@ -1948,6 +1995,224 @@ async def save_private_topic_link(message,data):
 
 
 
+def quiet_hours(ts=None):
+    hour=local_time(now_ts() if ts is None else ts).hour
+    return hour>=23 or hour<7
+
+def place_heading(p):
+    address=db.one('SELECT * FROM place_addresses WHERE place_id=?',(p['id'],)) if p.get('id') else None
+    label=p['name']
+    if address: label+=f" · {address['settlement']}, {address['street']}, {address['house']}"
+    return f"🏠 {label} · {p['sq']}"
+
+def graph_update_heading(payload,previous,days):
+    now=local_time();today=now.strftime('%d.%m.%Y')
+    def state(data,day):
+        if day not in data['days']: return None
+        return tuple((a,b) for a,b in intervals_for({'days':{day:data['days'][day]}}) if b>now),not bool(data['days'][day])
+    changed=[d for d in days if state(payload,d)!=state(previous,d)]
+    if not changed: changed=days
+    def scope():
+        if len(changed)>1: return 'на сьогодні й завтра'
+        return 'на сьогодні' if changed and changed[0]==today else 'на завтра'
+    known=[d for d in changed if d in payload['days']]
+    lost=[d for d in changed if d in previous['days'] and d not in payload['days']]
+    if lost and not known: return '⚪ Раніше опублікований графік більше недоступний'
+    if not known: return '⚪ Графік очікується'
+    if known and len(known)==len(changed) and all(not payload['days'][d] for d in known):
+        return '🟢 '+scope().capitalize()+' відключень не заплановано'
+    appeared=known and all(d not in previous['days'] for d in known) and not lost
+    return ('📅 З’явився графік ' if appeared else '🔄 Оновився графік ')+scope()
+
+def valid_address_source(url):
+    parsed=urlparse(url)
+    return parsed.scheme=='https' and parsed.netloc in ('www.roe.vsei.ua','roe.vsei.ua') and parsed.path.startswith('/wp-content/uploads/') and parsed.path.lower().endswith('.pdf')
+
+def address_normalize(value):
+    value=unicodedata.normalize('NFKC',value).casefold().replace('’',"'").replace('ʼ',"'")
+    return re.sub(r'\s+',' ',re.sub(r"[\W_]+",' ',value,flags=re.UNICODE)).strip()
+
+def address_house(value):
+    value=re.sub(r'\s+','',value).casefold().removeprefix('№')
+    value=value.translate(str.maketrans('abceiox','авсеіох'))
+    return value if re.fullmatch(r'\d{1,4}[а-яіїєґ]?(?:[/\-]\d{1,4}[а-яіїєґ]?)?',value) else None
+
+def street_matches(details,street,house):
+    query=re.sub(r'^(вулиця|вул|провулок|пров|проспект|просп)\s+','',address_normalize(street))
+    fragments=re.split(r'\b(?:вул\.?|вулиця|пров\.?|провулок|проспект)\s*|,\s*(?=[А-ЯІЇЄҐа-яіїєґA-Za-z])',details,flags=re.I)
+    answer=[]
+    for fragment in fragments:
+        normalized=address_normalize(fragment)
+        match=re.search(r'(?<!\w)'+re.escape(query)+r'(?!\w)',normalized)
+        if not match: continue
+        tail=normalized[match.end():]
+        numbers=[address_house(v) for v in re.findall(r'\b\d{1,4}(?:\s*[а-яіїєґ](?!\w))?(?!\w)',tail)]
+        exact=house in numbers
+        ranged=any(int(a)<=int(re.match(r'\d+',house)[0])<=int(b) for a,b in re.findall(r'(\d+)\s*[-–—]\s*(\d+)',fragment))
+        if exact or ranged or not re.search(r'\d',tail) or 'частков' in normalized:
+            answer.append(fragment.strip())
+    return answer
+
+def address_candidates(data):
+    scope=data['scope']
+    rows=db.all('SELECT * FROM address_catalog WHERE scope=? AND (?=\'city\' OR town_search LIKE ?) ORDER BY community,sq,id',
+                (scope,scope,'%'+address_normalize(data['settlement'])+'%'))
+    found=[]
+    for row in rows:
+        # A whole settlement is only a possible match when it is explicitly marked as such.
+        town=address_normalize(data['settlement'])
+        complete=row['details'].strip().casefold()=='повністю' or bool(re.search(r'(?<!\w)'+re.escape(town)+r'\s+повністю\b',row['town_search']))
+        snippets=street_matches(row['details'],data['street'],data['house'])
+        if snippets or complete:
+            row['match_note']='; '.join(snippets) if snippets else row['settlements']+' — повністю'
+            found.append(row)
+    return found
+
+async def place_method(cid,data):
+    data={**data,'token':secrets.token_hex(4)}
+    db.session(cid,'address_method',data)
+    token=data['token']
+    return await say(cid,'🏠 Як додати місце?\n\nМожна знайти підчергу за будинком або обрати її самостійно. Будинок додавати не обов’язково; квартира й телефон не потрібні.',
+                     buttons([[('📍 Знайти за адресою',f'addr:search:{token}')],[('🔢 Обрати лише підчергу',f'addr:manual:{token}')],[('Скасувати','cancel')]]))
+
+def address_flow(cid):
+    state=db.session(cid)
+    if not state or not state['kind'].startswith('address_'): return None
+    data=state['payload']
+    if data.get('pid'):
+        p=db.place(cid,data['pid'])
+        if not p or p['sq']!=data['original_sq']: return None
+    return state
+
+async def address_input(message,state):
+    cid=message.chat.id;state=address_flow(cid)
+    if not state: return await say(cid,'Пошук застарів. Відкрийте «Мої адреси» й почніть знову.',main_keyboard(cid))
+    data=state['payload'];kind=state['kind'];text=' '.join(message.text.split())
+    token=data['token']
+    back=buttons([[('← До вибору способу',f'addr:restart:{token}')],[('Скасувати','cancel')]])
+    if kind=='address_town':
+        if not 2<=len(text)<=80: return await say(cid,'Напишіть назву населеного пункту, до 80 символів.',back)
+        data['settlement']=re.sub(r'^(?:м\.|с\.|смт\s+)\s*','',text,flags=re.I).strip()
+        db.session(cid,'address_street',data)
+        return await say(cid,'Напишіть назву вулиці, без номера будинку. Наприклад: Соборна.',back)
+    if kind=='address_street':
+        if not 2<=len(text)<=80: return await say(cid,'Напишіть назву вулиці, від 2 до 80 символів.',back)
+        data['street']=re.sub(r'^(?:вул\.|вулиця)\s*','',text,flags=re.I).strip()
+        db.session(cid,'address_house',data)
+        return await say(cid,'Напишіть номер будинку, наприклад 285А або 12/1. Номер квартири не потрібний.',back)
+    if kind=='address_house':
+        house=address_house(text)
+        if not house: return await say(cid,'Потрібен лише номер будинку: 12, 12А або 12/1. Квартиру не вказуйте.',back)
+        data['house']=house
+        db.session(cid,'address_results',data)
+        return await show_address_results(cid,data)
+    return await say(cid,'Оберіть дію кнопкою або скасуйте пошук: /cancel.',back)
+
+async def show_address_results(cid,data,page=0):
+    found=address_candidates(data);page=max(0,min(page,max(0,(len(found)-1)//6)))
+    rows=[];token=data['token']
+    for row in found[page*6:page*6+6]:
+        rows.append([(f"Підчерга {row['sq']} · {row['community'][:24]}",f"addr:pick:{token}:{row['id']}")])
+    nav=[]
+    if page: nav.append(('←',f'addr:page:{token}:{page-1}'))
+    if len(found)>(page+1)*6: nav.append(('Далі →',f'addr:page:{token}:{page+1}'))
+    if nav: rows.append(nav)
+    rows.extend([[('🔎 Інший пошук',f'addr:search:{token}')],[('🔢 Обрати лише підчергу',f'addr:manual:{token}')],[('Скасувати','cancel')]])
+    heading=f"📍 {data['settlement']}, {data['street']}, {data['house']}"
+    info=(f'Знайдено можливих відповідностей: {len(found)}. Відкрийте запис і перевірте будинки та примітки перед підтвердженням.' if found else
+          'Однозначної відповідності не знайдено. Спробуйте коротшу назву вулиці або оберіть підчергу самостійно. Бот не вгадує підчергу.')
+    return await say(cid,heading+'\n\n'+info+f"\n\nДовідник: {db.get_meta('address_catalog_date','не завантажено')}",buttons(rows))
+
+async def address_callback(cid,parts):
+    if len(parts)<3: return
+    action=parts[1]
+    if action in ('begin','unlink') and len(parts)==3 and parts[2].isdigit():
+        p=db.place(cid,int(parts[2]))
+        if not p: return await show_places(cid)
+        if action=='unlink':
+            db.run('DELETE FROM place_addresses WHERE place_id=?',(p['id'],))
+            return await show_places(cid)
+        return await place_method(cid,{'pid':p['id'],'original_sq':p['sq'],'name':p['name']})
+    state=address_flow(cid)
+    if not state or parts[2]!=state['payload']['token']:
+        return await say(cid,'Цей пошук уже завершено або застарів. Відкрийте «Мої адреси».',main_keyboard(cid))
+    data=state['payload'];token=data['token']
+    if action=='restart' and len(parts)==3: return await place_method(cid,{k:v for k,v in data.items() if k in ('pid','original_sq','name')})
+    if action=='manual' and len(parts)==3:
+        if data.get('pid'):
+            db.clear_session(cid)
+            return await say(cid,'Оберіть підчергу самостійно. При зміні підчерги попередня прив’язка до будинку буде прибрана.',queue_keyboard(f"sqchange:{data['pid']}"))
+        db.session(cid,'addqueue',{'name':data['name']})
+        return await say(cid,'Оберіть свою підчергу. Адресу вказувати не потрібно.',queue_keyboard('sqnew'))
+    if action=='search' and len(parts)==3:
+        if not db.one('SELECT id FROM address_catalog LIMIT 1'):
+            return await say(cid,'Довідник адрес зараз недоступний. Можна обрати підчергу вручну.',buttons([[('🔢 Обрати підчергу',f'addr:manual:{token}')],[('Скасувати','cancel')]]))
+        db.session(cid,'address_scope',data)
+        return await say(cid,'Де розташований будинок?',buttons([[('м. Рівне',f'addr:scope:{token}:city')],[('Рівненська область',f'addr:scope:{token}:region')],[('Скасувати','cancel')]]))
+    if action=='scope' and len(parts)==4 and parts[3] in ('city','region'):
+        data['scope']=parts[3]
+        if parts[3]=='city':
+            data['settlement']='Рівне';db.session(cid,'address_street',data)
+            return await say(cid,'Напишіть назву вулиці, без номера будинку. Наприклад: Соборна.',buttons([[('Скасувати','cancel')]]))
+        db.session(cid,'address_town',data)
+        return await say(cid,'Напишіть назву населеного пункту. Наприклад: Березне. Квартиру чи телефон вводити не потрібно.',buttons([[('Скасувати','cancel')]]))
+    if action=='page' and len(parts)==4 and parts[3].isdigit() and state['kind']=='address_results':
+        return await show_address_results(cid,data,int(parts[3]))
+    if action=='pick' and len(parts)==4 and state['kind']=='address_results':
+        row=next((r for r in address_candidates(data) if r['id']==parts[3]),None)
+        if not row: return await show_address_results(cid,data)
+        data['entry_id']=row['id'];data['entry_sq']=row['sq']
+        db.session(cid,'address_confirm',data)
+        note=row['match_note'][:1500]
+        text=(f"📍 {data['settlement']}, {data['street']}, {data['house']}\n\nПідчерга в обраному записі: {row['sq']}\n"
+              f"Громада: {row['community']}\n\nЗапис джерела:\n{row['settlements'][:450]}\n{note}\n\n"
+              'Перевірте номер будинку, діапазони та позначку «частково». Підчерга застосовується лише після вашого підтвердження. Графік і надалі береться за підчергою, а не з вимірювання світла у будинку.')
+        markup=buttons([[('✅ Підтвердити будинок і підчергу',f'addr:confirm:{token}')],[('← До результатів',f'addr:results:{token}')],[('Скасувати','cancel')]])
+        markup.inline_keyboard.insert(1,[InlineKeyboardButton(text=f"📄 Офіційний документ · стор. {row['page']}",url=row['source_url']+f"#page={row['page']}")])
+        return await say(cid,text+f"\n\nДовідник: {db.get_meta('address_catalog_date','')}",markup)
+    if action=='results' and len(parts)==3 and state['kind']=='address_confirm':
+        db.session(cid,'address_results',data);return await show_address_results(cid,data)
+    if action=='confirm' and len(parts)==3 and state['kind']=='address_confirm':
+        row=db.one('SELECT * FROM address_catalog WHERE id=?',(data.get('entry_id'),))
+        if not row or row['sq']!=data.get('entry_sq'): return await place_method(cid,data)
+        first=not db.places(cid)
+        if data.get('pid'): p=db.place(cid,data['pid'])
+        else:
+            if len(db.places(cid))>=MAX_PLACES: return await show_places(cid)
+            p=db.add_place(cid,data['name'],row['sq'])
+        with db.conn:
+            if p['sq']!=row['sq']:
+                db.conn.execute('UPDATE places SET sq=? WHERE id=? AND chat_id=?',(row['sq'],p['id'],cid))
+                db.conn.execute("UPDATE outbox SET status='cancelled' WHERE place_id=? AND status='pending'",(p['id'],))
+            db.conn.execute('INSERT INTO place_addresses VALUES(?,?,?,?,?,?,?) ON CONFLICT(place_id) DO UPDATE SET settlement=excluded.settlement,street=excluded.street,house=excluded.house,source_url=excluded.source_url,source_note=excluded.source_note,confirmed=excluded.confirmed',
+                            (p['id'],data['settlement'],data['street'],data['house'],row['source_url'],row['details'][:2000],now_ts()))
+        db.clear_session(cid)
+        if first:
+            db.session(cid,'firstnotice',{'pid':p['id']})
+            return await say(cid,'✅ Будинок збережено.\nЗа скільки хвилин попереджати про відключення та відновлення?',
+                             buttons([[(f'За {n} хв',f"welcome_notice:{p['id']}:{n}") for n in NOTICES]]))
+        return await say(cid,'✅ Будинок збережено.\n\n'+status_text(cid),main_keyboard(cid))
+
+async def check_address_sources():
+    day=local_time().strftime('%Y-%m-%d')
+    if db.get_meta('address_source_check')==day or not db.get_meta('address_catalog_sources'): return
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as session:
+            async with session.get(URL,headers={'User-Agent':'ROE-Light-Bot/3.0'}) as response:
+                response.raise_for_status();raw=await response.content.read(2*1024*1024+1)
+                if len(raw)>2*1024*1024: raise ValueError('Oversized directory source page')
+        soup=BeautifulSoup(raw,'lxml');links=set()
+        for a in soup.find_all('a',href=True):
+            label=a.get_text(' ',strip=True).casefold()
+            if 'дізнатися чергу' in label:
+                link=urljoin(URL,a['href'])
+                if valid_address_source(link): links.add(link)
+        if len(links)>=2:
+            db.set_meta('address_source_check',day)
+            if links!=set(json.loads(db.get_meta('address_catalog_sources'))):
+                if ADMIN_ID: db.enqueue(ADMIN_ID,'📍 На сайті змінилися посилання на довідники підчерг. Потрібно перевірити й оновити address_catalog.json. Збережені підчерги користувачів автоматично не змінено.',kind='admin',dedupe='address-sources:'+hashlib.sha256(jdump(sorted(links)).encode()).hexdigest()[:16])
+    except (aiohttp.ClientError,TimeoutError,ValueError): log.warning('Address source check unavailable; cached catalog kept')
+
 async def main():
     global db,bot
     logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -1969,7 +2234,7 @@ async def main():
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
         tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop,hide_legacy_group_panels)]
-        log.info("Light bot v2.9 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        log.info("Light bot v3.0 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
@@ -1979,6 +2244,7 @@ async def main():
 
 if __name__=="__main__":
     asyncio.run(main())
+
 
 
 
