@@ -1,4 +1,4 @@
-"""Opt-in personal sensor test. Never broadcast sensor data to a subqueue/group."""
+"""Address-scoped building sensor. One poller; no subqueue-wide sensor broadcasts."""
 import asyncio
 import hashlib
 import json
@@ -7,6 +7,8 @@ import os
 import sqlite3
 import stat
 import time
+import re
+import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -38,6 +40,12 @@ def binding(db, admin, config):
     pid = config.get('place_id')
     if type(pid) is not int or pid <= 0:
         return None
+    # A physical sensor belongs to its configured building, independently of the
+    # owner's personal subscription. This snapshot is installed only at rollout.
+    building=config.get('building_address')
+    if isinstance(building,dict) and supported_address({**building,'sq':config.get('sq')}):
+        return {**building,'sq':config['sq'],'id':pid,'chat_id':admin,
+                'name':'ЖК «Шоколад»','enabled':1,'subscribed':1,'blocked':0}
     row = db.one('SELECT p.*,u.subscribed,u.blocked,a.settlement,a.street,a.house '
                  'FROM places p JOIN users u ON u.chat_id=p.chat_id '
                  'JOIN place_addresses a ON a.place_id=p.id WHERE p.id=? AND p.chat_id=?', (pid, admin))
@@ -58,14 +66,17 @@ def binding_key(admin, place, session):
 
 def delivery_allowed(db, admin, directory, row):
     """Recheck opt-in/address at delivery, including retries of already queued events."""
+    if row['kind'] in ('building_sensor','group_sensor'):
+        return public_delivery_allowed(db,admin,directory,row)
     try:
         if row['chat_id'] != admin or admin <= 0:
             return False
         folder = Path(directory) / 'xiaomi'
         config = small_json(folder / 'config.json')
         place = binding(db, admin, config)
+        user=db.one('SELECT subscribed,blocked FROM users WHERE chat_id=?',(admin,))
         if (not place or row['place_id'] != place['id'] or not place['enabled']
-                or not place['subscribed'] or place['blocked']):
+                or not user or not user['subscribed'] or user['blocked']):
             return False
         session = validate_session(small_json(folder / 'session.json', private=True))
         payload = json.loads(row['payload'])
@@ -92,7 +103,7 @@ def observe(previous, raw, ts, poll=60):
     else:
         state['errors'] = 0
         state['error_since'] = 0
-        if raw == state['stable'] and not state['error_notified']:
+        if raw == state['stable'] and not state['error_notified'] and not state['uncertain']:
             state.update(candidate=None, candidate_since=0, samples=0)
         else:
             if state['candidate'] != raw:
@@ -146,33 +157,81 @@ def schedule_note(db, sq, ts):
 
 
 def message(db, place, event, ts):
-    location = f"🏠 {place['name']} · підчерга {place['sq']}\n{place['settlement']}, {place['street']}, {place['house']}"
-    clock = datetime.fromtimestamp(event['at'], TZ).strftime('%H:%M')
-    kind = event['kind']
-    if kind == 'unavailable':
-        return ('⚪ Не вдається перевірити розетку\n\n' + location + '\n\n'
-                'Хмара Xiaomi не повертає надійного стану. Це не підтвердження відключення світла.\n\n'
-                'Тест лише для тебе. Графік і звичайні сповіщення працюють окремо.')
-    if kind == 'initial':
-        title = '🔌 Особистий тест розетки підключено'
-        info = 'Розетка в мережі.' if event['status'] == 'online' else 'Розетка зараз поза мережею. Причина невідома.'
-        info += '\nПеревіряю раз на хвилину; сповіщаю після двох однакових перевірок.'
-    elif kind == 'offline':
-        title = '🔴 Розетка втратила зв’язок'
-        info = f'Перший сигнал недоступності: {clock}.\nМожливе відключення світла або збій Wi-Fi.'
-    elif kind == 'online':
-        title = '🟢 Розетка знову в мережі'
-        info = f'Доступність помічено о {clock}.'
-        if event.get('offline_seconds') is not None:
-            minutes = int(event['offline_seconds'] // 60)
-            info += f'\nПеріод втрати зв’язку: близько {minutes} хв.'
-    else:
-        title = '🔌 Перевірка Xiaomi знову працює'
-        info = 'Розетка в мережі.' if event['status'] == 'online' else 'Розетка поза мережею. Причина невідома.'
-    if event.get('uncertain') and kind in ('online', 'offline'):
-        info += '\nПід час перерви перевірок точний час зміни невідомий.'
-    return '\n\n'.join((title, location, info, schedule_note(db, place['sq'], ts),
-                        'Джерело: хмара Xiaomi. Це лише точка встановлення розетки, не вся підчерга.'))
+    location=f"🏠 {place['settlement']}, {place['street']}, {place['house']} · підчерга {place['sq']}"
+    clock=datetime.fromtimestamp(event['at'],TZ).strftime('%H:%M')
+    status=event.get('status')
+    title=('🟢 За даними датчика, світло відновилося' if status=='online' else
+           '🔴 За даними датчика, світло зникло')
+    if event['kind']=='initial': title='💡 Датчик підключено'
+    if event['kind']=='unavailable':
+        return '⚪ Дані датчика тимчасово недоступні. Графіки й звичайні попередження продовжують працювати.'
+    return '\n\n'.join((title,location,f'Час виявлення: {clock}.',schedule_note(db,place['sq'],ts),
+        'Дані точки в будинку. Збій Wi-Fi або інтернету може впливати на показники.'))
+
+
+def supported_address(row):
+    """Exact building only; never share one sensor with the entire subqueue."""
+    def normalize(value):
+        return re.sub(r'[^\w]+',' ',unicodedata.normalize('NFKC',str(value)).casefold()).strip()
+    town=re.sub(r'^(?:м|місто) +','',normalize(row.get('settlement','')))
+    street=re.sub(r'^(?:вул|вулиця) +','',normalize(row.get('street','')))
+    house=re.sub(r'\s+','',str(row.get('house','')).casefold()).removeprefix('№').replace('a','а')
+    return town=='рівне' and street=='соборна' and house=='285а' and row.get('sq')=='5.1'
+
+
+def recipients(db):
+    people=db.all('SELECT p.*,a.settlement,a.street,a.house FROM places p JOIN users u ON u.chat_id=p.chat_id JOIN place_addresses a ON a.place_id=p.id WHERE p.enabled=1 AND u.subscribed=1 AND u.blocked=0')
+    groups=db.all('SELECT g.*,a.settlement,a.street,a.house FROM group_subscriptions g JOIN group_addresses a ON a.chat_id=g.chat_id JOIN group_registry r ON r.chat_id=g.chat_id WHERE g.enabled=1 AND g.blocked=0 AND r.active=1')
+    return [dict(p,sensor_group=False) for p in people if supported_address(p)]+[dict(g,name='ЖК «Шоколад»',sensor_group=True) for g in groups if supported_address(g)]
+
+
+def recipient(db,row):
+    if row['chat_id']<0:
+        return db.one('SELECT g.*,a.settlement,a.street,a.house,r.active FROM group_subscriptions g JOIN group_addresses a ON a.chat_id=g.chat_id JOIN group_registry r ON r.chat_id=g.chat_id WHERE g.chat_id=?',(row['chat_id'],))
+    return db.one('SELECT p.*,a.settlement,a.street,a.house,u.subscribed,u.blocked FROM places p JOIN users u ON u.chat_id=p.chat_id JOIN place_addresses a ON a.place_id=p.id WHERE p.id=? AND p.chat_id=?',(row['place_id'],row['chat_id']))
+
+
+def sensor_source(db,admin,directory):
+    folder=Path(directory)/'xiaomi'
+    config=small_json(folder/'config.json')
+    place=binding(db,admin,config)
+    if not place or not supported_address(place): return None
+    session=validate_session(small_json(folder/'session.json',private=True))
+    return place,binding_key(admin,place,session)
+
+
+def already_online(db,admin,directory,row,ts):
+    try:
+        p=recipient(db,row)
+        if not p or not supported_address(p): return False
+        source=sensor_source(db,admin,directory)
+        if not source: return False
+        saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(source[1],))
+        state=json.loads(saved['payload']) if saved else {}
+        return (state.get('stable')=='online' and state.get('candidate') is None
+                and not state.get('errors') and not state.get('uncertain')
+                and 0<=ts-state.get('last_checked',0)<=150)
+    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return False
+
+
+def public_delivery_allowed(db,admin,directory,row):
+    try:
+        source=sensor_source(db,admin,directory)
+        if not source: return False
+        p=recipient(db,row)
+        payload=json.loads(row['payload'])
+        if not p or not supported_address(p) or not p['enabled'] or p['blocked']: return False
+        if row['chat_id']>0 and not p['subscribed']: return False
+        if row['chat_id']<0 and (not p['active'] or payload.get('group_revision')!=p['revision']): return False
+        field='on_alert' if payload.get('sensor_status')=='online' else 'off_alert'
+        if not p[field]: return False
+        saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(source[1],))
+        state=json.loads(saved['payload']) if saved else {}
+        return (payload.get('sensor_binding')==source[1] and payload.get('sensor_sequence')==state.get('sequence')
+                and state.get('stable')==payload.get('sensor_status') and not state.get('errors')
+                and not state.get('uncertain') and state.get('candidate') is None
+                and 0<=int(time.time())-state.get('last_checked',0)<=150)
+    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return False
 
 
 def prepare_store(db):
@@ -183,29 +242,41 @@ def prepare_store(db):
 
 def record(db, place, key, raw, ts, poll=60):
     with db.conn:
-        old = db.one('SELECT payload FROM sensor_tests WHERE key=?', (key,))
-        state, event = observe(json.loads(old['payload']) if old else None, raw, ts, poll)
+        old=db.one('SELECT payload FROM sensor_tests WHERE key=?',(key,))
+        state,event=observe(json.loads(old['payload']) if old else None,raw,ts,poll)
         if event:
-            # Expire older unsent sensor notices rather than deliver contradictory states late.
-            db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_test' AND place_id=? AND status='pending'", (place['id'],))
-            markup = {'inline_keyboard': [
-                [{'text': '📅 Відкрити графік', 'callback_data': f"open:{place['id']}:0"}],
-                [{'text': '💡 Повідомити', 'callback_data': f"light:{place['sq']}:ask"},
-                 {'text': '👀 Чи є світло?', 'callback_data': f"light:{place['sq']}:view"}]]}
-            payload = json.dumps({'text': message(db, place, event, ts), 'markup': markup,
-                                  'sensor_binding': key}, ensure_ascii=False)
-            db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
-                (place['chat_id'], 'sensor_test', payload, f'xiaomi:{key}:{event["sequence"]}',
-                 place['id'], ts, ts + 180, ts))
-        db.conn.execute('INSERT INTO sensor_tests VALUES(?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload',
-                        (key, json.dumps(state, separators=(',', ':'))))
+            db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind IN ('sensor_test','building_sensor','group_sensor') AND status='pending'")
+            # Initial/recovered/technical states are not a reason to broadcast to residents.
+            if event['kind'] in ('online','offline') and supported_address(place):
+                seen=set()
+                for target in recipients(db):
+                    cid=target['chat_id']
+                    if cid in seen: continue
+                    if not target['on_alert' if event['status']=='online' else 'off_alert']: continue
+                    seen.add(cid)
+                    group=target['sensor_group']
+                    kind='group_sensor' if group else 'building_sensor'
+                    markup=None if group else {'inline_keyboard':[
+                        [{'text':'📅 Відкрити графік','callback_data':f"open:{target['id']}:0"}],
+                        [{'text':'💡 Повідомити','callback_data':f"light:{target['sq']}:ask"},
+                         {'text':'👀 Чи є світло?','callback_data':f"light:{target['sq']}:view"}]]}
+                    payload={'text':message(db,target,event,ts),'markup':markup,'sensor_binding':key,
+                             'sensor_sequence':state['sequence'],'sensor_status':event['status']}
+                    if group: payload.update(group_revision=target['revision'],group_sq=target['sq'])
+                    db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
+                        (cid,kind,json.dumps(payload,ensure_ascii=False),f"building:{key}:{state['sequence']}:{cid}",None if group else target['id'],ts,ts+180,ts))
+            elif event['kind']=='unavailable':
+                payload=json.dumps({'text':message(db,place,event,ts),'sensor_binding':key},ensure_ascii=False)
+                db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
+                    (place['chat_id'],'sensor_test',payload,f"xiaomi:{key}:{state['sequence']}",place['id'],ts,ts+180,ts))
+        db.conn.execute('INSERT INTO sensor_tests VALUES(?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload',(key,json.dumps(state,separators=(',',':'))))
     return event
 
 
 async def monitor(db, admin, directory):
     folder = Path(directory) / 'xiaomi'
     if admin <= 0 or not (folder / 'config.json').is_file():
-        LOG.info('Personal Xiaomi test disabled')
+        LOG.info('Building Xiaomi test disabled')
         return
     failures = 0
     while True:
@@ -214,12 +285,8 @@ async def monitor(db, admin, directory):
             config = small_json(folder / 'config.json')
             place = binding(db, admin, config)
             if not place:
-                LOG.warning('Personal Xiaomi test paused: binding unavailable or changed')
+                LOG.warning('Building Xiaomi test paused: binding unavailable or changed')
                 await asyncio.sleep(300)
-                continue
-            if not place['enabled'] or not place['subscribed'] or place['blocked']:
-                db.run("UPDATE outbox SET status='cancelled' WHERE kind='sensor_test' AND place_id=? AND status='pending'", (place['id'],))
-                await asyncio.sleep(60)
                 continue
             session = validate_session(small_json(folder / 'session.json', private=True))
             key = binding_key(admin, place, session)
@@ -228,7 +295,7 @@ async def monitor(db, admin, directory):
             ts = int(time.time())
             event = record(db, place, key, raw, ts)
             if event:
-                LOG.info('Personal Xiaomi event queued: %s', event['kind'])
+                LOG.info('Building Xiaomi event queued: %s', event['kind'])
             failures = 0 if raw in VALID else failures + 1
             # A failed cloud request changes neither subscription settings nor outage state.
             if failures > 3:
@@ -236,6 +303,6 @@ async def monitor(db, admin, directory):
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            LOG.warning('Personal Xiaomi test unavailable: %s', type(error).__name__)
+            LOG.warning('Building Xiaomi test unavailable: %s', type(error).__name__)
             delay = 300
         await asyncio.sleep(delay)

@@ -1,4 +1,4 @@
-"""ROE light bot v3.1: optional personal sensor test. Credentials come from environment."""
+"""ROE light bot v3.2: address-scoped building sensor. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -57,7 +57,13 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=5000")
         if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.get_meta('address_night_v30'):
             self.backup()  # Preserve all existing data before adding community-report tables.
+        if self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='users'") and not self.one("SELECT name FROM sqlite_master WHERE type='table' AND name='group_addresses'"):
+            self.backup()
         self.conn.executescript("""
+        CREATE TABLE IF NOT EXISTS group_addresses(chat_id INTEGER PRIMARY KEY,
+          settlement TEXT NOT NULL,street TEXT NOT NULL,house TEXT NOT NULL,
+          source_url TEXT NOT NULL,source_note TEXT NOT NULL,confirmed INTEGER NOT NULL);
+
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS users(chat_id INTEGER PRIMARY KEY,created INTEGER NOT NULL,
           blocked INTEGER NOT NULL DEFAULT 0,subscribed INTEGER NOT NULL DEFAULT 1,selected INTEGER,name TEXT NOT NULL DEFAULT '');
@@ -862,8 +868,14 @@ async def reminder_loop():
         except Exception: log.exception("Reminder scheduling failed")
         await asyncio.sleep(20)
 
+def sensor_already_online(row):
+    try:
+        from xiaomi_sensor import already_online
+        return already_online(db,ADMIN_ID,DATA_DIR,row,now_ts())
+    except (ImportError,OSError,ValueError,sqlite3.Error): return False
+
 def eligible(row):
-    if row['kind']=='sensor_test':
+    if row['kind'] in ('sensor_test','building_sensor','group_sensor'):
         try:
             from xiaomi_sensor import delivery_allowed
             return delivery_allowed(db,ADMIN_ID,DATA_DIR,row)
@@ -893,6 +905,7 @@ def eligible(row):
         return True
     if row["kind"].startswith("reminder_"):
         kind=row["kind"].split("_",1)[1]
+        if kind=='on' and sensor_already_online(row): return False
         if not p["off_alert" if kind=="off" else "on_alert"] or row["notice"] not in json.loads(p["notices"]): return False
         payload,fetched=db.schedule(p["sq"])
         if not fetched or now_ts()-fetched>STALE_SECONDS: return None
@@ -1011,7 +1024,7 @@ def group_queue_keyboard(revision):
     return buttons(rows+[[("← Назад","g:panel")]])
 
 def group_settings(group):
-    return buttons([[("📍 Змінити підчергу","g:choose"),("⏱ Час попередження","g:timing")],
+    return buttons([[("🏠 Обрати будинок / адресу","g:address")],[("📍 Змінити підчергу","g:choose"),("⏱ Час попередження","g:timing")],
       [("📍 Тема надсилання",f"g:topic:{group['revision']}")],
       [("🔕 Вимкнути сповіщення" if group["enabled"] else "🔔 Увімкнути сповіщення",f"g:toggle:{group['revision']}:enabled")],
       [("📅 Показати графік","g:view:0")],[("Додаткові налаштування","g:advanced")]])
@@ -1063,6 +1076,10 @@ def change_group(cid,fields):
     allowed={"sq","notices","enabled","updates","off_alert","on_alert","thread_id"}
     if not fields or not set(fields)<=allowed: raise ValueError("Invalid group settings")
     with db.conn:
+        if 'sq' in fields:
+            old=group_subscription(cid)
+            if old and old['sq']!=fields['sq']:
+                db.conn.execute('DELETE FROM group_addresses WHERE chat_id=?',(cid,))
         db.conn.execute("UPDATE group_subscriptions SET "+",".join(f"{field}=?" for field in fields)+",revision=revision+1,blocked=0 WHERE chat_id=?",(*fields.values(),cid))
         db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind LIKE 'group_%' AND status='pending'",(cid,))
 
@@ -1087,6 +1104,7 @@ def group_eligible(row):
     if row["kind"]=="group_update": return bool(group["updates"])
     if row["kind"].startswith("group_reminder_"):
         kind=row["kind"].rsplit("_",1)[1]
+        if kind=='on' and sensor_already_online(row): return False
         if kind not in ("on","off"): return False
         if not group["off_alert" if kind=="off" else "on_alert"] or row["notice"] not in json.loads(group["notices"]): return False
         payload,fetched=db.schedule(group["sq"])
@@ -1114,6 +1132,10 @@ def migrate_group(old,new):
     registry=db.one('SELECT * FROM group_registry WHERE chat_id=?',(old,))
     if (not group and not registry) or old==new: return
     with db.conn:
+        address=db.one('SELECT * FROM group_addresses WHERE chat_id=?',(old,))
+        if address and not group_subscription(new):
+            db.conn.execute('UPDATE OR IGNORE group_addresses SET chat_id=? WHERE chat_id=?',(new,old))
+        db.conn.execute('DELETE FROM group_addresses WHERE chat_id=?',(old,))
         if group and group_subscription(new):
             db.conn.execute("DELETE FROM group_subscriptions WHERE chat_id=?",(old,))
             db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind LIKE 'group_%' AND status='pending'",(old,))
@@ -1850,6 +1872,11 @@ async def show_private_group_settings(cid,gid,checked=False):
     notices=json.loads(group['notices'])
     timing=' / '.join(str(n) for n in notices)+' хв' if notices and (group['off_alert'] or group['on_alert']) else 'вимкнені'
     text=f"🏢 {title}\nПідчерга {group['sq']}\n\n🔔 Сповіщення: {state}\n⏱ Попередження: {timing}\n📍 Тема: {topic_name(gid,group['thread_id'])}\n\nУ групу надходить лише текст, без кнопок налаштувань."
+    address=db.one('SELECT * FROM group_addresses WHERE chat_id=?',(gid,))
+    if address:
+        text+=f"\n\n🏠 {address['settlement']}, {address['street']}, {address['house']}"
+        from xiaomi_sensor import supported_address
+        if supported_address({**address,'sq':group['sq']}): text+='\n💡 Додатково: сповіщення за даними датчика.'
     return await say(cid,text,private_group_markup(group_settings(group),gid))
 
 
@@ -1908,6 +1935,13 @@ async def private_group_callback(cb):
     if action in ('settings','panel') and len(parts)==3:
         await sync_group_details(gid)
         return await show_private_group_settings(cid,gid,checked=True)
+    if action=='address' and len(parts)==3:
+        if not group:
+            return await show_private_group_settings(cid,gid,checked=True)
+        data={'gid':gid,'group_revision':group['revision'],'name':private_group_name(gid),'token':secrets.token_hex(4)}
+        db.session(cid,'address_method',data)
+        return await say(cid,'🏠 Оберіть будинок для групи. Графік залишиться за підчергою; для підтримуваного будинку додадуться дані датчика.',
+            buttons([[('📍 Знайти за адресою',f"addr:search:{data['token']}")],[('🔢 Залишити лише підчергу',f"addr:manual:{data['token']}")],[('← Назад',f'gp:{gid}:settings')]]))
     if action=='choose' and len(parts)==3:
         return await say(cid,f'🏢 {private_group_name(gid)}\n\nОберіть підчергу.',private_group_markup(group_queue_keyboard(group['revision'] if group else 0),gid))
     if group and action=='timing' and len(parts)==3: return await show_private_group_timing(cid,gid,group)
@@ -2085,6 +2119,9 @@ def address_flow(cid):
     state=db.session(cid)
     if not state or not state['kind'].startswith('address_'): return None
     data=state['payload']
+    if data.get('gid'):
+        group=group_subscription(data['gid'])
+        if not group or group['revision']!=data.get('group_revision'): return None
     if data.get('pid'):
         p=db.place(cid,data['pid'])
         if not p or p['sq']!=data['original_sq']: return None
@@ -2094,6 +2131,11 @@ async def address_input(message,state):
     cid=message.chat.id;state=address_flow(cid)
     if not state: return await say(cid,'Пошук застарів. Відкрийте «Мої адреси» й почніть знову.',main_keyboard(cid))
     data=state['payload'];kind=state['kind'];text=' '.join(message.text.split())
+    if data.get('gid'):
+        error=await private_group_permission(data['gid'],cid)
+        if error:
+            db.clear_session(cid)
+            return await say(cid,error)
     token=data['token']
     back=buttons([[('← До вибору способу',f'addr:restart:{token}')],[('Скасувати','cancel')]])
     if kind=='address_town':
@@ -2143,8 +2185,19 @@ async def address_callback(cid,parts):
     if not state or parts[2]!=state['payload']['token']:
         return await say(cid,'Цей пошук уже завершено або застарів. Відкрийте «Мої адреси».',main_keyboard(cid))
     data=state['payload'];token=data['token']
-    if action=='restart' and len(parts)==3: return await place_method(cid,{k:v for k,v in data.items() if k in ('pid','original_sq','name')})
+    if data.get('gid'):
+        error=await private_group_permission(data['gid'],cid)
+        if error:
+            db.clear_session(cid)
+            return await say(cid,error)
+    if action=='restart' and len(parts)==3: return await place_method(cid,{k:v for k,v in data.items() if k in ('pid','original_sq','name','gid','group_revision')})
     if action=='manual' and len(parts)==3:
+        if data.get('gid'):
+            gid=data['gid']
+            db.run('DELETE FROM group_addresses WHERE chat_id=?',(gid,))
+            change_group(gid,{'sq':group_subscription(gid)['sq']})
+            db.clear_session(cid)
+            return await say(cid,'Оберіть підчергу для групи.',private_group_markup(group_queue_keyboard(group_subscription(gid)['revision']),gid))
         if data.get('pid'):
             db.clear_session(cid)
             return await say(cid,'Оберіть підчергу самостійно. При зміні підчерги попередня прив’язка до будинку буде прибрана.',queue_keyboard(f"sqchange:{data['pid']}"))
@@ -2181,6 +2234,15 @@ async def address_callback(cid,parts):
     if action=='confirm' and len(parts)==3 and state['kind']=='address_confirm':
         row=db.one('SELECT * FROM address_catalog WHERE id=?',(data.get('entry_id'),))
         if not row or row['sq']!=data.get('entry_sq'): return await place_method(cid,data)
+        if data.get('gid'):
+            gid=data['gid']
+            with db.conn:
+                db.conn.execute('UPDATE group_subscriptions SET sq=?,revision=revision+1,blocked=0 WHERE chat_id=?',(row['sq'],gid))
+                db.conn.execute("UPDATE outbox SET status='cancelled' WHERE chat_id=? AND kind LIKE 'group_%' AND status='pending'",(gid,))
+                db.conn.execute('INSERT INTO group_addresses VALUES(?,?,?,?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET settlement=excluded.settlement,street=excluded.street,house=excluded.house,source_url=excluded.source_url,source_note=excluded.source_note,confirmed=excluded.confirmed',
+                    (gid,data['settlement'],data['street'],data['house'],row['source_url'],row['details'][:2000],now_ts()))
+            db.clear_session(cid)
+            return await show_private_group_settings(cid,gid,checked=True)
         first=not db.places(cid)
         if data.get('pid'): p=db.place(cid,data['pid'])
         else:
@@ -2245,7 +2307,7 @@ async def main():
             tasks.append(asyncio.create_task(monitor(db,ADMIN_ID,DATA_DIR),name='xiaomi_sensor'))
         except ImportError:
             log.warning('Optional Xiaomi module unavailable; regular bot remains active')
-        log.info("Light bot v3.1 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        log.info("Light bot v3.2 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()
