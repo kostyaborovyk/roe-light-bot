@@ -160,7 +160,7 @@ def schedule_note(db, sq, ts, checked_ts=None):
 
 
 def message(db, place, event, ts):
-    location=f"🏠 {place['settlement']}, {place['street']}, {place['house']} · підчерга {place['sq']}"
+    location=f"🏠 Соборна, 285А · підчерга {place['sq']}"
     clock=datetime.fromtimestamp(event['at'],TZ).strftime('%H:%M')
     status=event.get('status')
     title=('🟢 За даними датчика, світло відновилося' if status=='online' else
@@ -168,9 +168,20 @@ def message(db, place, event, ts):
     if event['kind']=='initial': title='💡 Датчик підключено'
     if event['kind']=='unavailable':
         return '⚪ Дані датчика тимчасово недоступні. Графіки й звичайні попередження продовжують працювати.'
-    if event.get('outside'): title='🔴 Виявлено відключення поза графіком'
     note=event.get('schedule_note') or schedule_note(db,place['sq'],ts)
-    return '\n\n'.join((title,location,f'Час виявлення: {clock}.',note))
+    if event.get('outside'):
+        title='🔴 Виявлено відключення поза графіком'
+        note='📅 За опублікованим графіком зараз має бути світло.\n\nПричина та час відновлення поки невідомі.'
+    elif note.startswith('За графіком: відключення '):
+        hours=note.removeprefix('За графіком: відключення ').rstrip('.')
+        note=(f'📅 За графіком відключення мало тривати до {hours.split("–")[-1]}.' if status=='online'
+              else f'📅 Відключення за графіком: {hours}')
+    elif note=='За графіком: зараз має бути світло.':
+        note='📅 За графіком зараз має бути світло.'
+    elif status=='offline':
+        note=('📅 Графік на сьогодні ще очікується.' if 'очікуються' in note else '📅 Актуальний графік недоступний.')+'\nЧас відновлення поки невідомий.'
+    else: note='📅 '+note.removeprefix('За графіком: ')
+    return f'{title}\n🕒 Час виявлення: {clock}\n\n{location}\n\n{note}'
 
 
 def supported_address(row):
@@ -332,8 +343,9 @@ def record(db, place, key, raw, ts, poll=60):
                         state['public_off']=False
                         token=secrets.token_hex(8)
                         state['review']={'token':token,'event':event,'expires':ts+1800}
-                        review_note='Поза графіком' if event['outside'] else 'Актуальний графік недоступний'
-                        text=f"⚠️ Датчик не в мережі · Соборна, 285А\n\n{review_note}. Перевірити, чи справді немає світла.\nБез підтвердження мешканцям повідомлення не надсилатиметься."
+                        review_note='За графіком зараз має бути світло.' if event['outside'] else 'Актуальний графік недоступний.'
+                        clock=datetime.fromtimestamp(event['at'],TZ).strftime('%H:%M')
+                        text=f"⚠️ Перевірити наявність світла\n🕒 Датчик став недоступним о {clock}\n\n🏠 Соборна, 285А\n\n📅 {review_note}\n\nНадіслати мешканцям повідомлення про відключення?"
                         markup={'inline_keyboard':[[{'text':'🔴 Світла немає','callback_data':f'sr:{token}:off'},
                             {'text':'🟢 Світло є','callback_data':f'sr:{token}:on'}],[{'text':'Пропустити','callback_data':f'sr:{token}:skip'}]]}
                         payload=json.dumps({'text':text,'markup':markup,'sensor_binding':key,'review_token':token},ensure_ascii=False)

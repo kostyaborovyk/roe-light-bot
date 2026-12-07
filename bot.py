@@ -822,23 +822,30 @@ async def site_loop():
         await asyncio.sleep(CHECK_SECONDS)
 
 
+def notification_heading(p):
+    address=(db.one('SELECT * FROM place_addresses WHERE place_id=?',(p['id'],)) if p.get('id') else
+             db.one('SELECT * FROM group_addresses WHERE chat_id=?',(p['group_id'],)) if p.get('group_id') else None)
+    if address:
+        from xiaomi_sensor import supported_address
+        if supported_address({**address,'sq':p['sq']}): return f"🏠 Соборна, 285А · підчерга {p['sq']}"
+        return f"🏠 {address['settlement']}, {address['street']}, {address['house']} · підчерга {p['sq']}"
+    return place_heading(p)
+
 def reminder_text(p,event_ts,kind,ts=None):
     ts=now_ts() if ts is None else ts
-    now=local_time(ts)
-    event=local_time(event_ts)
-    remaining=duration_text(event_ts-ts)
-    place=place_heading(p)
+    now=local_time(ts);event=local_time(event_ts)
+    remaining=duration_text(event_ts-ts);place=notification_heading(p)
     if kind=='on':
-        clock=f'о {event:%H:%M}' if event.date()==now.date() else event_label(event,now)
-        return f'🟢 Очікується відновлення\n{place}\n\nЗа графіком — {clock}, через {remaining}.'
+        clock=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
+        return f'🟢 Відновлення за графіком через {remaining}\n\n{place}\n\n🕒 Запланований час: {clock}'
     payload,_=db.schedule(p['sq'])
     end=next((b for a,b in intervals_for(payload) if int(a.timestamp())==event_ts),None)
     start=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
-    details=[f'Початок за графіком: {start}']
+    details=[f'📅 Початок за графіком: {start}']
     if end:
-        finish=f'{end:%H:%M}' if end.date()==now.date() else event_label(end,now)
-        details=[f'За графіком: {start}–{finish}',f'Тривалість — {duration_text(end.timestamp()-event_ts)}.']
-    return f'🔴 За {remaining} — можливе відключення\n{place}\n\n'+'\n'.join(details)+'\n\nЗа даними Рівнеобленерго.'
+        finish=f'{end:%H:%M}' if end.date()==event.date() else event_label(end,now)
+        details=[f'📅 За графіком: {start}–{finish}',f'⏳ Тривалість: {duration_text(end.timestamp()-event_ts)}']
+    return f'🔴 Можливе відключення через {remaining}\n\n{place}\n\n'+'\n'.join(details)+'\n\nДжерело: Рівнеобленерго.'
 
 
 def queue_reminders(ts=None):
@@ -1014,7 +1021,7 @@ def group_subscription(cid):
     return db.one("SELECT * FROM group_subscriptions WHERE chat_id=?",(cid,))
 
 def group_place(group):
-    return {"name":"Будинок","sq":group["sq"]}
+    return {"name":"Будинок","sq":group["sq"],"group_id":group["chat_id"]}
 
 def group_graph_keyboard(sq=None):
     return InlineKeyboardMarkup(inline_keyboard=[light_notification_buttons(sq,public=True)]) if sq in SUBQUEUES else None
@@ -1738,13 +1745,13 @@ async def handler_error(event):
     return True
 
 def time_entities(text):
-    """Bold planned event clocks only. Entity offsets use Telegram UTF-16 units."""
+    """Bold event clocks and compact notification headings; UTF-16 offsets."""
     pattern=re.compile(r'\b(?:[01]\d|2[0-4]):[0-5]\d(?:\s*[–—−-]\s*(?:[01]\d|2[0-4]):[0-5]\d)?\b')
     entities=[]
     offset=0
     for line in text.splitlines(keepends=True):
         stripped=line.lstrip()
-        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
+        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ','🕒 Час виявлення:','🕒 Датчик став недоступним о ','🕒 Запланований час:','📅 Відключення за графіком:','📅 За графіком:','📅 Початок за графіком:','📅 За графіком відключення мало тривати до ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
         if any(word in stripped.lower() for word in ('оновився графік','з’явився графік','графік очікується')): allowed=False
         if allowed:
             for match in pattern.finditer(line):
@@ -1752,7 +1759,19 @@ def time_entities(text):
                 length=len(match.group().encode('utf-16-le'))//2
                 entities.append(MessageEntity(type='bold',offset=start,length=length))
         offset+=len(line)
-    return entities
+    first=text.split('\n',1)[0]
+    titles=('🔴 За даними датчика, світло зникло','🟢 За даними датчика, світло відновилося',
+            '🔴 Виявлено відключення поза графіком','⚠️ Перевірити наявність світла')
+    compact=first in titles or first.startswith(('🔴 Можливе відключення через ','🟢 Відновлення за графіком через '))
+    if compact:
+        length=len(first.encode('utf-16-le'))//2
+        entities=[e for e in entities if e.offset>=length]
+        entities.insert(0,MessageEntity(type='bold',offset=0,length=length))
+        duration=re.search(r'(?m)^⏳ Тривалість: (.+)$',text)
+        if duration:
+            entities.append(MessageEntity(type='bold',offset=len(text[:duration.start(1)].encode('utf-16-le'))//2,
+                                          length=len(duration[1].encode('utf-16-le'))//2))
+    return sorted(entities,key=lambda e:e.offset)
 
 def cancel_invalid_reminders(sq,payload):
     valid={'reminder_off':{int(a.timestamp()) for a,b in intervals_for(payload)},
