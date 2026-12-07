@@ -1,4 +1,4 @@
-"""ROE light bot v3.0: optional buildings, quiet nights and clear alerts. Credentials come from environment."""
+"""ROE light bot v3.1: optional personal sensor test. Credentials come from environment."""
 import asyncio
 import contextlib
 import functools
@@ -863,6 +863,12 @@ async def reminder_loop():
         await asyncio.sleep(20)
 
 def eligible(row):
+    if row['kind']=='sensor_test':
+        try:
+            from xiaomi_sensor import delivery_allowed
+            return delivery_allowed(db,ADMIN_ID,DATA_DIR,row)
+        except ImportError:
+            return False
     if row["kind"].startswith("group_"): return group_eligible(row)
     user=db.one("SELECT * FROM users WHERE chat_id=?",(row["chat_id"],))
     if user and user["blocked"]: return False
@@ -2234,7 +2240,12 @@ async def main():
               ("schedule","Графік будинку"),("setup","Підключити групу — для адміністратора"),
               ("settings","Налаштування групи — для адміністратора"),("stop","Вимкнути сповіщення групи")]],scope=BotCommandScopeAllGroupChats())
         tasks=[asyncio.create_task(fn(),name=fn.__name__) for fn in (site_loop,reminder_loop,outbox_loop,maintenance_loop,growth_loop,hide_legacy_group_panels)]
-        log.info("Light bot v3.0 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
+        try:
+            from xiaomi_sensor import monitor
+            tasks.append(asyncio.create_task(monitor(db,ADMIN_ID,DATA_DIR),name='xiaomi_sensor'))
+        except ImportError:
+            log.warning('Optional Xiaomi module unavailable; regular bot remains active')
+        log.info("Light bot v3.1 started; users=%s; groups=%s",db.one("SELECT COUNT(*) n FROM users")["n"],db.one("SELECT COUNT(*) n FROM group_subscriptions")["n"])
         await dp.start_polling(bot)
     finally:
         for task in tasks: task.cancel()

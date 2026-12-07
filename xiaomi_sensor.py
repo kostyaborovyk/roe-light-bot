@@ -1,0 +1,241 @@
+"""Opt-in personal sensor test. Never broadcast sensor data to a subqueue/group."""
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import stat
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from xiaomi_cloud import read_state, validate_session
+
+TZ = ZoneInfo('Europe/Kyiv')
+LOG = logging.getLogger('xiaomi-sensor')
+VALID = ('online', 'offline')
+
+
+def small_json(path, private=False):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 16384:
+        raise ValueError('Invalid local configuration')
+    if private and os.name != 'nt' and stat.S_IMODE(path.stat().st_mode) & 0o077:
+        raise ValueError('Session must be private')
+    return json.loads(path.read_text(encoding='utf-8'))
+
+
+def address_hash(row):
+    return hashlib.sha256(json.dumps([row[k] for k in ('settlement', 'street', 'house')],
+                         ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def binding(db, admin, config):
+    if admin <= 0 or not isinstance(config, dict) or config.get('enabled') is not True:
+        return None
+    pid = config.get('place_id')
+    if type(pid) is not int or pid <= 0:
+        return None
+    row = db.one('SELECT p.*,u.subscribed,u.blocked,a.settlement,a.street,a.house '
+                 'FROM places p JOIN users u ON u.chat_id=p.chat_id '
+                 'JOIN place_addresses a ON a.place_id=p.id WHERE p.id=? AND p.chat_id=?', (pid, admin))
+    if not row or row['sq'] != config.get('sq') or address_hash(row) != config.get('address_hash'):
+        return None
+    return row
+
+
+def fresh_state():
+    return {'stable': None, 'candidate': None, 'candidate_since': 0, 'samples': 0,
+            'last_checked': 0, 'error_since': 0, 'errors': 0, 'error_notified': False,
+            'uncertain': False, 'offline_since': 0, 'sequence': 0}
+
+
+def binding_key(admin, place, session):
+    return hashlib.sha256(f'{admin}:{place["id"]}:{place["sq"]}:{session["user_id"]}:{session["target_mac"]}'.encode()).hexdigest()[:24]
+
+
+def delivery_allowed(db, admin, directory, row):
+    """Recheck opt-in/address at delivery, including retries of already queued events."""
+    try:
+        if row['chat_id'] != admin or admin <= 0:
+            return False
+        folder = Path(directory) / 'xiaomi'
+        config = small_json(folder / 'config.json')
+        place = binding(db, admin, config)
+        if (not place or row['place_id'] != place['id'] or not place['enabled']
+                or not place['subscribed'] or place['blocked']):
+            return False
+        session = validate_session(small_json(folder / 'session.json', private=True))
+        payload = json.loads(row['payload'])
+        return payload.get('sensor_binding') == binding_key(admin, place, session)
+    except Exception:
+        return False
+
+
+def observe(previous, raw, ts, poll=60):
+    """Two consistent samples; unknown observations can never imply power off."""
+    state = dict(previous or fresh_state())
+    if state.get('last_checked') and ts - state['last_checked'] > poll * 3:
+        state.update(candidate=None, candidate_since=0, samples=0, uncertain=True)
+    state['last_checked'] = ts
+    event = None
+    if raw not in VALID:
+        state.update(candidate=None, candidate_since=0, samples=0, uncertain=True)
+        state['errors'] += 1
+        if not state['error_since']:
+            state['error_since'] = ts
+        if state['errors'] >= 3 and ts - state['error_since'] >= poll * 2 and not state['error_notified']:
+            state['error_notified'] = True
+            event = {'kind': 'unavailable', 'at': ts}
+    else:
+        state['errors'] = 0
+        state['error_since'] = 0
+        if raw == state['stable'] and not state['error_notified']:
+            state.update(candidate=None, candidate_since=0, samples=0)
+        else:
+            if state['candidate'] != raw:
+                state.update(candidate=raw, candidate_since=ts, samples=1)
+            else:
+                state['samples'] += 1
+            if state['samples'] >= 2 and ts - state['candidate_since'] >= max(30, poll * .75):
+                before = state['stable']
+                event = {'kind': 'initial' if before is None else 'recovered' if before == raw else raw,
+                         'status': raw, 'at': state['candidate_since'], 'uncertain': state['uncertain']}
+                if raw == 'online' and before == 'offline' and not state['uncertain']:
+                    event['offline_seconds'] = max(0, state['candidate_since'] - state['offline_since'])
+                if raw == 'offline' and before != 'offline':
+                    state['offline_since'] = state['candidate_since']
+                state.update(stable=raw, candidate=None, candidate_since=0, samples=0,
+                             error_notified=False, uncertain=False)
+    if event:
+        state['sequence'] += 1
+        event['sequence'] = state['sequence']
+    return state, event
+
+
+def schedule_note(db, sq, ts):
+    payload, fetched = db.schedule(sq)
+    if not fetched or not 0 <= ts - fetched <= 900:
+        return 'За графіком: актуальні дані поки недоступні.'
+    now = datetime.fromtimestamp(ts, TZ)
+    days = payload.get('days', {})
+    day = now.strftime('%d.%m.%Y')
+    try:
+        for date, ranges in days.items():
+            midnight = datetime.strptime(date, '%d.%m.%Y').replace(tzinfo=TZ)
+            for start, end in ranges:
+                def clock(value):
+                    h, m = map(int, value.split(':'))
+                    if not 0 <= h <= 24 or not 0 <= m < 60 or h == 24 and m:
+                        raise ValueError('Invalid time')
+                    return midnight + timedelta(hours=h, minutes=m)
+                a, b = clock(start), clock(end)
+                if end == '23:59':
+                    b += timedelta(minutes=1)
+                if b < a:
+                    b += timedelta(days=1)
+                if a <= now < b:
+                    return f'За графіком: відключення {start}–{end}.'
+        if day in days:
+            return 'За графіком: зараз має бути світло.'
+        return 'За графіком: дані на сьогодні ще очікуються.'
+    except (TypeError, ValueError, AttributeError):
+        return 'За графіком: стан поки не визначено.'
+
+
+def message(db, place, event, ts):
+    location = f"🏠 {place['name']} · підчерга {place['sq']}\n{place['settlement']}, {place['street']}, {place['house']}"
+    clock = datetime.fromtimestamp(event['at'], TZ).strftime('%H:%M')
+    kind = event['kind']
+    if kind == 'unavailable':
+        return ('⚪ Не вдається перевірити розетку\n\n' + location + '\n\n'
+                'Хмара Xiaomi не повертає надійного стану. Це не підтвердження відключення світла.\n\n'
+                'Тест лише для тебе. Графік і звичайні сповіщення працюють окремо.')
+    if kind == 'initial':
+        title = '🔌 Особистий тест розетки підключено'
+        info = 'Розетка в мережі.' if event['status'] == 'online' else 'Розетка зараз поза мережею. Причина невідома.'
+        info += '\nПеревіряю раз на хвилину; сповіщаю після двох однакових перевірок.'
+    elif kind == 'offline':
+        title = '🔴 Розетка втратила зв’язок'
+        info = f'Перший сигнал недоступності: {clock}.\nМожливе відключення світла або збій Wi-Fi.'
+    elif kind == 'online':
+        title = '🟢 Розетка знову в мережі'
+        info = f'Доступність помічено о {clock}.'
+        if event.get('offline_seconds') is not None:
+            minutes = int(event['offline_seconds'] // 60)
+            info += f'\nПеріод втрати зв’язку: близько {minutes} хв.'
+    else:
+        title = '🔌 Перевірка Xiaomi знову працює'
+        info = 'Розетка в мережі.' if event['status'] == 'online' else 'Розетка поза мережею. Причина невідома.'
+    if event.get('uncertain') and kind in ('online', 'offline'):
+        info += '\nПід час перерви перевірок точний час зміни невідомий.'
+    return '\n\n'.join((title, location, info, schedule_note(db, place['sq'], ts),
+                        'Джерело: хмара Xiaomi. Це лише точка встановлення розетки, не вся підчерга.'))
+
+
+def prepare_store(db):
+    if not db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='sensor_tests'"):
+        db.backup()
+        db.run('CREATE TABLE IF NOT EXISTS sensor_tests(key TEXT PRIMARY KEY,payload TEXT NOT NULL)')
+
+
+def record(db, place, key, raw, ts, poll=60):
+    with db.conn:
+        old = db.one('SELECT payload FROM sensor_tests WHERE key=?', (key,))
+        state, event = observe(json.loads(old['payload']) if old else None, raw, ts, poll)
+        if event:
+            # Expire older unsent sensor notices rather than deliver contradictory states late.
+            db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_test' AND place_id=? AND status='pending'", (place['id'],))
+            markup = {'inline_keyboard': [
+                [{'text': '📅 Відкрити графік', 'callback_data': f"open:{place['id']}:0"}],
+                [{'text': '💡 Повідомити', 'callback_data': f"light:{place['sq']}:ask"},
+                 {'text': '👀 Чи є світло?', 'callback_data': f"light:{place['sq']}:view"}]]}
+            payload = json.dumps({'text': message(db, place, event, ts), 'markup': markup,
+                                  'sensor_binding': key}, ensure_ascii=False)
+            db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
+                (place['chat_id'], 'sensor_test', payload, f'xiaomi:{key}:{event["sequence"]}',
+                 place['id'], ts, ts + 180, ts))
+        db.conn.execute('INSERT INTO sensor_tests VALUES(?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload',
+                        (key, json.dumps(state, separators=(',', ':'))))
+    return event
+
+
+async def monitor(db, admin, directory):
+    folder = Path(directory) / 'xiaomi'
+    if admin <= 0 or not (folder / 'config.json').is_file():
+        LOG.info('Personal Xiaomi test disabled')
+        return
+    failures = 0
+    while True:
+        delay = 60
+        try:
+            config = small_json(folder / 'config.json')
+            place = binding(db, admin, config)
+            if not place:
+                LOG.warning('Personal Xiaomi test paused: binding unavailable or changed')
+                await asyncio.sleep(300)
+                continue
+            if not place['enabled'] or not place['subscribed'] or place['blocked']:
+                db.run("UPDATE outbox SET status='cancelled' WHERE kind='sensor_test' AND place_id=? AND status='pending'", (place['id'],))
+                await asyncio.sleep(60)
+                continue
+            session = validate_session(small_json(folder / 'session.json', private=True))
+            key = binding_key(admin, place, session)
+            prepare_store(db)
+            raw = await asyncio.to_thread(read_state, session)
+            ts = int(time.time())
+            event = record(db, place, key, raw, ts)
+            if event:
+                LOG.info('Personal Xiaomi event queued: %s', event['kind'])
+            failures = 0 if raw in VALID else failures + 1
+            # A failed cloud request changes neither subscription settings nor outage state.
+            if failures > 3:
+                delay = min(300, 60 * 2 ** min(failures - 3, 3))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            LOG.warning('Personal Xiaomi test unavailable: %s', type(error).__name__)
+            delay = 300
+        await asyncio.sleep(delay)
