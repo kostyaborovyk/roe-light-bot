@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import time
 import re
+import secrets
 import unicodedata
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -66,6 +67,8 @@ def binding_key(admin, place, session):
 
 def delivery_allowed(db, admin, directory, row):
     """Recheck opt-in/address at delivery, including retries of already queued events."""
+    if row['kind']=='sensor_review':
+        return review_delivery_allowed(db,admin,directory,row)
     if row['kind'] in ('building_sensor','group_sensor'):
         return public_delivery_allowed(db,admin,directory,row)
     try:
@@ -126,9 +129,9 @@ def observe(previous, raw, ts, poll=60):
     return state, event
 
 
-def schedule_note(db, sq, ts):
+def schedule_note(db, sq, ts, checked_ts=None):
     payload, fetched = db.schedule(sq)
-    if not fetched or not 0 <= ts - fetched <= 900:
+    if not fetched or not 0 <= (ts if checked_ts is None else checked_ts) - fetched <= 900:
         return 'За графіком: актуальні дані поки недоступні.'
     now = datetime.fromtimestamp(ts, TZ)
     days = payload.get('days', {})
@@ -165,7 +168,9 @@ def message(db, place, event, ts):
     if event['kind']=='initial': title='💡 Датчик підключено'
     if event['kind']=='unavailable':
         return '⚪ Дані датчика тимчасово недоступні. Графіки й звичайні попередження продовжують працювати.'
-    return '\n\n'.join((title,location,f'Час виявлення: {clock}.',schedule_note(db,place['sq'],ts)))
+    if event.get('outside'): title='🔴 Виявлено відключення поза графіком'
+    note=event.get('schedule_note') or schedule_note(db,place['sq'],ts)
+    return '\n\n'.join((title,location,f'Час виявлення: {clock}.',note))
 
 
 def supported_address(row):
@@ -224,6 +229,7 @@ def public_delivery_allowed(db,admin,directory,row):
         if row['chat_id']<0 and (not p['active'] or payload.get('group_revision')!=p['revision']): return False
         field='on_alert' if payload.get('sensor_status')=='online' else 'off_alert'
         if not p[field]: return False
+        if payload.get('sensor_status')=='offline' and not payload.get('sensor_authorized'): return False
         saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(source[1],))
         state=json.loads(saved['payload']) if saved else {}
         return (payload.get('sensor_binding')==source[1] and payload.get('sensor_sequence')==state.get('sequence')
@@ -239,6 +245,69 @@ def prepare_store(db):
         db.run('CREATE TABLE IF NOT EXISTS sensor_tests(key TEXT PRIMARY KEY,payload TEXT NOT NULL)')
 
 
+def fanout(db,place,key,event,ts):
+    seen=set()
+    for target in recipients(db):
+        cid=target['chat_id']
+        if cid in seen: continue
+        if not target['on_alert' if event['status']=='online' else 'off_alert']: continue
+        seen.add(cid)
+        group=target['sensor_group']
+        kind='group_sensor' if group else 'building_sensor'
+        markup=None if group else {'inline_keyboard':[
+            [{'text':'📅 Відкрити графік','callback_data':f"open:{target['id']}:0"}],
+            [{'text':'💡 Повідомити','callback_data':f"light:{target['sq']}:ask"},
+             {'text':'👀 Чи є світло?','callback_data':f"light:{target['sq']}:view"}]]}
+        payload={'text':message(db,target,event,ts),'markup':markup,'sensor_binding':key,
+                 'sensor_sequence':event['sequence'],'sensor_status':event['status'],'sensor_authorized':True}
+        if group: payload.update(group_revision=target['revision'],group_sq=target['sq'])
+        db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
+            (cid,kind,json.dumps(payload,ensure_ascii=False),f"building:{key}:{event['sequence']}:{cid}",None if group else target['id'],ts,ts+180,ts))
+
+def review_delivery_allowed(db,admin,directory,row):
+    try:
+        if row['chat_id']!=admin: return False
+        source=sensor_source(db,admin,directory)
+        if not source: return False
+        saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(source[1],))
+        state=json.loads(saved['payload']) if saved else {}
+        request=state.get('review') or {}
+        payload=json.loads(row['payload'])
+        if (payload.get('sensor_binding')!=source[1] or payload.get('review_token')!=request.get('token')
+                or request.get('expires',0)<=int(time.time()) or state.get('stable')!='offline'): return False
+        if (state.get('candidate') is not None or state.get('errors') or state.get('uncertain')
+                or not 0<=int(time.time())-state.get('last_checked',0)<=150): return None
+        return True
+    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return False
+
+
+def confirm_review(db,admin,directory,cid,token,choice,ts):
+    if cid!=admin or choice not in ('off','on','skip'): return 'Недоступно.'
+    try:
+        source=sensor_source(db,admin,directory)
+        if not source: return 'Датчик недоступний.'
+        place,key=source
+        with db.conn:
+            saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(key,))
+            state=json.loads(saved['payload']) if saved else {}
+            request=state.get('review') or {}
+            if request.get('token')!=token or request.get('expires',0)<=ts:
+                return 'Цей запит уже завершено або застарів.'
+            if (state.get('stable')!='offline' or state.get('candidate') is not None
+                    or state.get('errors') or state.get('uncertain')
+                    or not 0<=ts-state.get('last_checked',0)<=150):
+                return 'Стан датчика змінився або перевірка недоступна. Необхідна свіжа перевірка.'
+            if choice=='off':
+                fanout(db,place,key,{**request['event'],'sequence':state['sequence']},ts)
+                state['public_off']=True
+            else: state['public_off']=False
+            state['review']=None
+            db.conn.execute('UPDATE sensor_tests SET payload=? WHERE key=?',(json.dumps(state,separators=(',',':')),key))
+            db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_review' AND status='pending'")
+        return 'Підтверджено. Сповіщення поставлено в чергу.' if choice=='off' else 'Збережено. Мешканцям нічого не надсилатиметься.'
+    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return 'Не вдалося перевірити запит. Спробувати пізніше.'
+
+
 def record(db, place, key, raw, ts, poll=60):
     with db.conn:
         old=db.one('SELECT payload FROM sensor_tests WHERE key=?',(key,))
@@ -247,23 +316,32 @@ def record(db, place, key, raw, ts, poll=60):
             db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind IN ('sensor_test','building_sensor','group_sensor') AND status='pending'")
             # Initial/recovered/technical states are not a reason to broadcast to residents.
             if event['kind'] in ('online','offline') and supported_address(place):
-                seen=set()
-                for target in recipients(db):
-                    cid=target['chat_id']
-                    if cid in seen: continue
-                    if not target['on_alert' if event['status']=='online' else 'off_alert']: continue
-                    seen.add(cid)
-                    group=target['sensor_group']
-                    kind='group_sensor' if group else 'building_sensor'
-                    markup=None if group else {'inline_keyboard':[
-                        [{'text':'📅 Відкрити графік','callback_data':f"open:{target['id']}:0"}],
-                        [{'text':'💡 Повідомити','callback_data':f"light:{target['sq']}:ask"},
-                         {'text':'👀 Чи є світло?','callback_data':f"light:{target['sq']}:view"}]]}
-                    payload={'text':message(db,target,event,ts),'markup':markup,'sensor_binding':key,
-                             'sensor_sequence':state['sequence'],'sensor_status':event['status']}
-                    if group: payload.update(group_revision=target['revision'],group_sq=target['sq'])
-                    db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
-                        (cid,kind,json.dumps(payload,ensure_ascii=False),f"building:{key}:{state['sequence']}:{cid}",None if group else target['id'],ts,ts+180,ts))
+                db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_review' AND status='pending'")
+                state.setdefault('public_off',bool(old and json.loads(old['payload']).get('stable')=='offline'))
+                state['review']=None
+                if event['kind']=='offline':
+                    note=schedule_note(db,place['sq'],event['at'],checked_ts=ts)
+                    event['schedule_note']=note
+                    if note.startswith('За графіком: відключення '):
+                        fanout(db,place,key,event,ts)
+                        state['public_off']=True
+                    else:
+                        event['outside']=note=='За графіком: зараз має бути світло.'
+                        if event['outside']:
+                            event['schedule_note']='За опублікованим графіком зараз має бути світло. Причина та час відновлення поки невідомі.'
+                        state['public_off']=False
+                        token=secrets.token_hex(8)
+                        state['review']={'token':token,'event':event,'expires':ts+1800}
+                        review_note='Поза графіком' if event['outside'] else 'Актуальний графік недоступний'
+                        text=f"⚠️ Датчик не в мережі · Соборна, 285А\n\n{review_note}. Перевірити, чи справді немає світла.\nБез підтвердження мешканцям повідомлення не надсилатиметься."
+                        markup={'inline_keyboard':[[{'text':'🔴 Світла немає','callback_data':f'sr:{token}:off'},
+                            {'text':'🟢 Світло є','callback_data':f'sr:{token}:on'}],[{'text':'Пропустити','callback_data':f'sr:{token}:skip'}]]}
+                        payload=json.dumps({'text':text,'markup':markup,'sensor_binding':key,'review_token':token},ensure_ascii=False)
+                        db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,due,expires,created) VALUES(?,?,?,?,?,?,?)',
+                            (place['chat_id'],'sensor_review',payload,f'review:{key}:{token}',ts,ts+1800,ts))
+                else:
+                    if state['public_off']: fanout(db,place,key,event,ts)
+                    state['public_off']=False
             elif event['kind']=='unavailable':
                 payload=json.dumps({'text':message(db,place,event,ts),'sensor_binding':key},ensure_ascii=False)
                 db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',

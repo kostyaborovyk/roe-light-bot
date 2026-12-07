@@ -875,7 +875,7 @@ def sensor_already_online(row):
     except (ImportError,OSError,ValueError,sqlite3.Error): return False
 
 def eligible(row):
-    if row['kind'] in ('sensor_test','building_sensor','group_sensor'):
+    if row['kind'] in ('sensor_test','building_sensor','group_sensor','sensor_review'):
         try:
             from xiaomi_sensor import delivery_allowed
             return delivery_allowed(db,ADMIN_ID,DATA_DIR,row)
@@ -1545,6 +1545,11 @@ async def callbacks(cb: CallbackQuery):
     db.user(cid,cb.from_user.full_name)
     state=db.session(cid)
     if state and state['kind']=='group_topic_link': db.clear_session(cid)
+    if (cb.data or '').startswith('sr:'):
+        from xiaomi_sensor import confirm_review
+        parts=cb.data.split(':')
+        text=confirm_review(db,ADMIN_ID,DATA_DIR,cid,parts[1],parts[2],now_ts()) if len(parts)==3 else 'Недоступно.'
+        return await cb.answer(text,show_alert=True)
     if (cb.data or '').startswith('gp:'): return await private_group_callback(cb)
     with contextlib.suppress(TelegramBadRequest,TelegramNetworkError,TelegramRetryAfter): await cb.answer()
     data=cb.data or ""
