@@ -165,8 +165,7 @@ def message(db, place, event, ts):
     if event['kind']=='initial': title='💡 Датчик підключено'
     if event['kind']=='unavailable':
         return '⚪ Дані датчика тимчасово недоступні. Графіки й звичайні попередження продовжують працювати.'
-    return '\n\n'.join((title,location,f'Час виявлення: {clock}.',schedule_note(db,place['sq'],ts),
-        'Дані точки в будинку. Збій Wi-Fi або інтернету може впливати на показники.'))
+    return '\n\n'.join((title,location,f'Час виявлення: {clock}.',schedule_note(db,place['sq'],ts)))
 
 
 def supported_address(row):
