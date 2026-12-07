@@ -166,6 +166,7 @@ def message(db, place, event, ts):
     title=('🟢 За даними датчика, світло відновилося' if status=='online' else
            '🔴 За даними датчика, світло зникло')
     if event['kind']=='initial': title='💡 Датчик підключено'
+    if event['kind']=='connection': title='🟢 За даними датчика, світло є'
     if event['kind']=='unavailable':
         return '⚪ Дані датчика тимчасово недоступні. Графіки й звичайні попередження продовжують працювати.'
     note=event.get('schedule_note') or schedule_note(db,place['sq'],ts)
@@ -181,7 +182,8 @@ def message(db, place, event, ts):
     elif status=='offline':
         note=('📅 Графік на сьогодні ще очікується.' if 'очікуються' in note else '📅 Актуальний графік недоступний.')+'\nЧас відновлення поки невідомий.'
     else: note='📅 '+note.removeprefix('За графіком: ')
-    return f'{title}\n🕒 Час виявлення: {clock}\n\n{location}\n\n{note}'
+    clock_line=f'🕒 Стан перевірено о {clock}' if event['kind']=='connection' else f'🕒 Час виявлення: {clock}'
+    return f'{title}\n{clock_line}\n\n{location}\n\n{note}'
 
 
 def supported_address(row):
@@ -227,6 +229,28 @@ def already_online(db,admin,directory,row,ts):
                 and not state.get('errors') and not state.get('uncertain')
                 and 0<=ts-state.get('last_checked',0)<=150)
     except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return False
+
+
+def current_building_status(db,admin,directory,place,ts):
+    """Read the shared observation for the home screen; never poll the cloud here."""
+    row=recipient(db,{'chat_id':place['chat_id'],'place_id':place['id']})
+    if not row or not supported_address(row): return None
+    unknown={'state':'unknown','text':'⚪ Наявність світла уточнюється'}
+    try:
+        source=sensor_source(db,admin,directory)
+        if not source: return unknown
+        saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(source[1],))
+        state=json.loads(saved['payload']) if saved else {}
+        if (state.get('errors') or state.get('uncertain') or state.get('candidate') is not None
+                or not 0<=ts-state.get('last_checked',0)<=150): return unknown
+        status=state.get('stable')
+        if status=='online': title='🟢 За даними датчика, світло є'
+        elif status=='offline' and state.get('public_off'):
+            title='🔴 За даними датчика, світла немає'
+        else: return unknown
+        clock=datetime.fromtimestamp(state['last_checked'],TZ).strftime('%H:%M')
+        return {'state':status,'text':f'{title}\n🕒 Перевірено о {clock}'}
+    except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return unknown
 
 
 def public_delivery_allowed(db,admin,directory,row):
@@ -290,6 +314,33 @@ def review_delivery_allowed(db,admin,directory,row):
                 or not 0<=int(time.time())-state.get('last_checked',0)<=150): return None
         return True
     except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return False
+
+
+def queue_group_connection(db,place,key,ts):
+    """One current-online notice per configured group, using the normal outbox."""
+    saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(key,))
+    state=json.loads(saved['payload']) if saved else {}
+    if (state.get('stable')!='online' or state.get('candidate') is not None or state.get('errors')
+            or state.get('uncertain') or not 0<=ts-state.get('last_checked',0)<=150): return
+    with db.conn:
+        for group in recipients(db):
+            if not group['sensor_group'] or not group['on_alert']: continue
+            dedupe=f"building-connect:{key}:{group['chat_id']}"
+            old=db.one('SELECT id,status FROM outbox WHERE dedupe=?',(dedupe,))
+            if old and old['status'] in ('sent','pending','failed'): continue
+            # A real restoration at connection time already conveys the current
+            # state; avoid sending two green messages for that same observation.
+            if db.one("SELECT id FROM outbox WHERE chat_id=? AND kind='group_sensor' AND status IN ('pending','sent') AND json_extract(payload,'$.sensor_binding')=? AND json_extract(payload,'$.sensor_sequence')=? AND json_extract(payload,'$.sensor_status')='online' AND dedupe!=?",
+                      (group['chat_id'],key,state['sequence'],dedupe)): continue
+            event={'kind':'connection','status':'online','at':state['last_checked']}
+            payload=json.dumps({'text':message(db,group,event,ts),'sensor_binding':key,
+                'sensor_sequence':state['sequence'],'sensor_status':'online','connection':True,
+                'group_revision':group['revision'],'group_sq':group['sq']},ensure_ascii=False)
+            if old:
+                db.conn.execute("UPDATE outbox SET payload=?,status='pending',due=?,expires=?,attempts=0,error=NULL WHERE id=?",(payload,ts,ts+180,old['id']))
+            else:
+                db.conn.execute('INSERT INTO outbox(chat_id,kind,payload,dedupe,due,expires,created) VALUES(?,?,?,?,?,?,?)',
+                    (group['chat_id'],'group_sensor',payload,dedupe,ts,ts+180,ts))
 
 
 def confirm_review(db,admin,directory,cid,token,choice,ts):
@@ -383,6 +434,7 @@ async def monitor(db, admin, directory):
             raw = await asyncio.to_thread(read_state, session)
             ts = int(time.time())
             event = record(db, place, key, raw, ts)
+            queue_group_connection(db,place,key,ts)
             if event:
                 LOG.info('Building Xiaomi event queued: %s', event['kind'])
             failures = 0 if raw in VALID else failures + 1

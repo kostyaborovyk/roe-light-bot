@@ -611,6 +611,16 @@ def status_text(cid):
                 start=f'{event:%H:%M}' if event.date()==now.date() else event_label(event,now)
                 blocks.append(f'🔴 Наступне відключення: {start}–{finish}\nЧерез {remaining} · тривалість {duration_text(end.timestamp()-event.timestamp())}')
         elif day in payload['days']: blocks.append('Наступних відключень у доступному графіку немає')
+    from xiaomi_sensor import current_building_status
+    sensor=current_building_status(db,ADMIN_ID,DATA_DIR,p,now_ts())
+    if sensor:
+        heading=blocks[0].split('\n',1)[0]
+        if sensor['state']=='online':
+            blocks=[heading,sensor['text']]+[b for b in blocks[1:] if not b.startswith('Очікуване відновлення:')]
+        else: blocks=[heading,sensor['text']]+blocks[1:]
+        from xiaomi_sensor import schedule_note
+        blocks=[b.replace('Очікуване відновлення:','Відновлення за графіком:',1) for b in blocks]
+        blocks.insert(2,'📅 '+schedule_note(db,p['sq'],now_ts()))
     marker=source_update()
     if marker: blocks.append(marker)
     user=db.one('SELECT subscribed FROM users WHERE chat_id=?',(cid,))
@@ -1751,7 +1761,7 @@ def time_entities(text):
     offset=0
     for line in text.splitlines(keepends=True):
         stripped=line.lstrip()
-        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ','🕒 Час виявлення:','🕒 Датчик став недоступним о ','🕒 Запланований час:','📅 Відключення за графіком:','📅 За графіком:','📅 Початок за графіком:','📅 За графіком відключення мало тривати до ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
+        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ','🕒 Час виявлення:','🕒 Стан перевірено о ','🕒 Перевірено о ','🕒 Датчик став недоступним о ','🕒 Запланований час:','📅 Відключення за графіком:','📅 За графіком:','📅 Початок за графіком:','📅 За графіком відключення мало тривати до ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
         if any(word in stripped.lower() for word in ('оновився графік','з’явився графік','графік очікується')): allowed=False
         if allowed:
             for match in pattern.finditer(line):
@@ -1760,7 +1770,7 @@ def time_entities(text):
                 entities.append(MessageEntity(type='bold',offset=start,length=length))
         offset+=len(line)
     first=text.split('\n',1)[0]
-    titles=('🔴 За даними датчика, світло зникло','🟢 За даними датчика, світло відновилося',
+    titles=('🔴 За даними датчика, світло зникло','🟢 За даними датчика, світло відновилося','🟢 За даними датчика, світло є',
             '🔴 Виявлено відключення поза графіком','⚠️ Перевірити наявність світла')
     compact=first in titles or first.startswith(('🔴 Можливе відключення через ','🟢 Відновлення за графіком через '))
     if compact:
@@ -1771,6 +1781,11 @@ def time_entities(text):
         if duration:
             entities.append(MessageEntity(type='bold',offset=len(text[:duration.start(1)].encode('utf-16-le'))//2,
                                           length=len(duration[1].encode('utf-16-le'))//2))
+    for match in re.finditer(r'(?m)^(?:🟢 За даними датчика, світло є|🔴 За даними датчика, світла немає)$',text):
+        start=len(text[:match.start()].encode('utf-16-le'))//2
+        length=len(match[0].encode('utf-16-le'))//2
+        if not any(e.offset==start and e.length==length for e in entities):
+            entities.append(MessageEntity(type='bold',offset=start,length=length))
     return sorted(entities,key=lambda e:e.offset)
 
 def cancel_invalid_reminders(sq,payload):
