@@ -162,6 +162,9 @@ def schedule_note(db, sq, ts, checked_ts=None):
 def message(db, place, event, ts):
     location=f"🏠 Соборна, 285А · підчерга {place['sq']}"
     clock=datetime.fromtimestamp(event['at'],TZ).strftime('%H:%M')
+    if event['kind']=='scheduled_online':
+        return (f'🟢 За даними датчика, світло є\n🕒 Стан перевірено о {clock}\n\n{location}\n\n'
+                f"📅 Відключення за графіком: {event['hours']}\n\nЯкщо світло зникне — надійде окреме сповіщення.")
     status=event.get('status')
     title=('🟢 За даними датчика, світло відновилося' if status=='online' else
            '🔴 За даними датчика, світло зникло')
@@ -279,7 +282,13 @@ def public_delivery_allowed(db,admin,directory,row):
         if row['chat_id']>0 and not p['subscribed']: return False
         if row['chat_id']<0 and (not p['active'] or payload.get('group_revision')!=p['revision']): return False
         field='on_alert' if payload.get('sensor_status')=='online' else 'off_alert'
-        if not p[field]: return False
+        automatic_group_notice=row['chat_id']<0 and payload.get('sensor_schedule_online') is True
+        if not automatic_group_notice and not p[field]: return False
+        if payload.get('sensor_schedule_online'):
+            from sensor_incidents import graph_state
+            period=payload.get('sensor_schedule_period') or {}
+            graph=graph_state(db,p['sq'],int(time.time()))
+            if graph['phase']!='off' or graph.get('start')!=period.get('start') or graph['end']!=period.get('end'): return False
         if payload.get('sensor_status')=='offline' and not payload.get('sensor_authorized'): return False
         saved=db.one('SELECT payload FROM sensor_tests WHERE key=?',(source[1],))
         state=json.loads(saved['payload']) if saved else {}
@@ -303,7 +312,8 @@ def fanout(db,place,key,event,ts):
     for target in recipients(db):
         cid=target['chat_id']
         if cid in seen: continue
-        if not target['on_alert' if event['status']=='online' else 'off_alert']: continue
+        automatic_group_notice=target['sensor_group'] and event['kind']=='scheduled_online'
+        if not automatic_group_notice and not target['on_alert' if event['status']=='online' else 'off_alert']: continue
         seen.add(cid)
         group=target['sensor_group']
         kind='group_sensor' if group else 'building_sensor'
@@ -313,6 +323,7 @@ def fanout(db,place,key,event,ts):
              {'text':'👀 Чи є світло?','callback_data':f"light:{target['sq']}:view"}]]}
         payload={'text':message(db,target,event,ts),'markup':markup,'sensor_binding':key,
                  'sensor_sequence':event['sequence'],'sensor_status':event['status'],'sensor_authorized':True,'sensor_incident':event.get('incident_id'),'sensor_possible':bool(event.get('possible'))}
+        if event['kind']=='scheduled_online': payload.update(sensor_schedule_online=True,sensor_schedule_period=event['schedule_period'])
         if group: payload.update(group_revision=target['revision'],group_sq=target['sq'])
         db.conn.execute('INSERT OR IGNORE INTO outbox(chat_id,kind,payload,dedupe,place_id,due,expires,created) VALUES(?,?,?,?,?,?,?,?)',
             (cid,kind,json.dumps(payload,ensure_ascii=False),f"building:{key}:{event.get('delivery_key',event['sequence'])}:{cid}",None if group else target['id'],ts,ts+180,ts))

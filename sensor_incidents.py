@@ -54,7 +54,7 @@ def graph_state(db,sq,ts,checked_ts=None):
                 if right<left: right+=timedelta(days=1)
                 intervals.append((int(left.timestamp()),int(right.timestamp())))
         active=next(((a,b) for a,b in intervals if a<=ts<b),None)
-        if active: answer.update(phase='off',end=active[1])
+        if active: answer.update(phase='off',start=active[0],end=active[1])
         elif now.strftime('%d.%m.%Y') in snapshot['days']:
             answer.update(phase='on',last_end=max((b for a,b in intervals if b<=ts),default=None))
     except (ValueError,TypeError,AttributeError): pass
@@ -123,6 +123,33 @@ def publish(db,place,key,state,inc,event,ts,mode):
         {'phase':inc.get('mismatch_phase',inc['phase']),'since':inc.get('mismatch_at')})
 
 
+def scheduled_online(db,place,key,previous,state,raw,ts,graph,poll):
+    """One durable notice per scheduled interval, after ten healthy online minutes."""
+    healthy=(raw=='online' and state.get('stable')=='online' and state.get('candidate') is None
+             and not state.get('errors') and not state.get('uncertain'))
+    if graph['phase']!='off' or not healthy:
+        state.pop('schedule_online_watch',None)
+        return
+    start,end=graph['start'],graph['end']
+    watch=state.get('schedule_online_watch') or {}
+    last=previous.get('last_checked',0)
+    if watch.get('start')!=start or not 0<=ts-last<=poll*3:
+        watch={'start':start,'since':ts}
+    state['schedule_online_watch']=watch
+    if ts-start<600 or ts-watch['since']<600: return
+    marker=f'schedule-online:{key}:{start}'
+    if db.one('SELECT value FROM meta WHERE key=?',(marker,)): return
+    # A restoration already announced in this interval supplies the same information.
+    restored=db.one("SELECT id FROM building_journal WHERE sensor_key=? AND kind='restored_notice' AND at>=? AND at<? LIMIT 1",(key,start,end))
+    db.conn.execute('INSERT OR IGNORE INTO meta VALUES(?,?)',(marker,str(end)))
+    db.conn.execute("DELETE FROM meta WHERE key LIKE 'schedule-online:%' AND CAST(value AS INTEGER)<?",(ts-90*86400,))
+    if restored: return
+    hours=datetime.fromtimestamp(start,TZ).strftime('%H:%M')+'–'+('24:00' if datetime.fromtimestamp(end,TZ).date()>datetime.fromtimestamp(start,TZ).date() else datetime.fromtimestamp(end,TZ).strftime('%H:%M'))
+    sensor.fanout(db,place,key,{'kind':'scheduled_online','status':'online','at':ts,'sequence':state['sequence'],
+        'delivery_key':f'schedule-online:{start}','schedule_period':{'start':start,'end':end},'hours':hours},ts)
+    log(db,key,None,'schedule_online_notice',ts,{'phase':'off','graph':graph['snapshot'],'period_start':start})
+
+
 def process(db,place,key,previous,state,event,raw,ts,poll=60):
     """Called on every poll, not just on edges: restoration deadlines also matter."""
     day=datetime.fromtimestamp(ts,TZ).date().isoformat()
@@ -137,6 +164,7 @@ def process(db,place,key,previous,state,event,raw,ts,poll=60):
     if event and event['kind']=='recovered': log(db,key,state.get('incident'),'cloud_recovered',ts)
     inc=state.get('incident')
     graph=graph_state(db,place['sq'],ts)
+    scheduled_online(db,place,key,previous,state,raw,ts,graph,poll)
     if changed and raw=='offline':
         if inc and not inc.get('ended'):
             inc['ended']=ts
@@ -245,7 +273,8 @@ LABELS={'incident_started':'Початок недоступності','adopted'
  'observation_offline':'Датчик поза мережею','planned_notice':'Сповіщення в межах графіка','mismatch_started':'Розбіжність із графіком',
  'review_requested':'Запит адміністратору','auto_notice':'Автоматичне попередження після очікування','manual_off':'Адміністратор: світла немає',
  'manual_on':'Адміністратор: світло є','manual_skip':'Адміністратор: пропущено','restored_notice':'Сповіщення про відновлення',
- 'closed_unpublished':'Завершено без розсилки','cloud_unavailable':'Перевірка Xiaomi недоступна','cloud_recovered':'Перевірка Xiaomi відновилася'}
+ 'closed_unpublished':'Завершено без розсилки','cloud_unavailable':'Перевірка Xiaomi недоступна','cloud_recovered':'Перевірка Xiaomi відновилася',
+ 'schedule_online_notice':'Світло є під час планового відключення'}
 
 
 def history(db,page=0):
