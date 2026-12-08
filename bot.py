@@ -1270,7 +1270,7 @@ def queue_keyboard(prefix):
     return buttons(rows)
 
 def admin_keyboard():
-    return buttons([[("📊 Статистика","admin:stats"),("🩺 Стан бота","admin:health")],
+    return buttons([[ ("🏠 Події будинку","buildinglog:0") ],[("📊 Статистика","admin:stats"),("🩺 Стан бота","admin:health")],
       [("📈 Зростання","growth:1")],
       [("📣 Розсилка","admin:broadcast"),("💾 Резервна копія","admin:backup")],
       [("✍️ Відгуки","admin:feedback"),("🔄 Перевірити сайт","admin:force")],
@@ -1365,12 +1365,30 @@ def growth_text(days=1,end=None):
     if days>1: lines.append("Лічильники дій — унікальні люди за період; одна людина може бути в кількох рядках.")
     return "\n".join(lines)
 
+async def show_building_events(cid,page=0):
+    if cid!=ADMIN_ID: return
+    from sensor_incidents import history,statistics
+    text,more=history(db,page)
+    if not page:
+        day=local_time().date()
+        report=statistics(db,day,day)
+        if report: text=report+'\n\n'+text
+    nav=[]
+    if page: nav.append(('← Новіші',f'buildinglog:{page-1}'))
+    if more: nav.append(('Старіші →',f'buildinglog:{page+1}'))
+    rows=([nav] if nav else [])+[[('Оновити','buildinglog:0')],[('← Адмінменю','admin:growthback')]]
+    return await say(cid,text,buttons(rows))
+
 async def show_growth(cid,days=1):
     if cid!=ADMIN_ID: return
     db.growth_day()
     total,active=db.growth_counts()
     db.run("UPDATE growth_days SET end_total=?,end_active=? WHERE day=?",(total,active,local_time().strftime("%Y-%m-%d")))
-    await say(cid,growth_text(days),buttons([[("Сьогодні","growth:1"),("7 днів","growth:7"),("30 днів","growth:30")],[("← Адмінменю","admin:growthback")]]))
+    from sensor_incidents import statistics
+    end=local_time().date()
+    building=statistics(db,end-timedelta(days=days-1),end)
+    text=growth_text(days)+('\n\n'+building if building else '')
+    await say(cid,text,buttons([[("Сьогодні","growth:1"),("7 днів","growth:7"),("30 днів","growth:30")],[("← Адмінменю","admin:growthback")]]))
 
 def queue_daily_growth():
     today=db.growth_day()
@@ -1388,8 +1406,11 @@ def queue_daily_growth():
     change=week[-1]["end_active"]-week[0]["start_active"]
     text=growth_text(1,yesterday)+f"\n\nЗа останні 7 днів:\n🆕 Нових користувачів: {new_week}\n📈 Зміна активних: {change:+d}"
     if week[0]["partial"] or week[0]["day"]>start: text+="\nТиждень: дані від початку обліку."
+    from sensor_incidents import statistics
+    building=statistics(db,yesterday,yesterday)
+    if building: text+='\n\n'+building
     db.enqueue(ADMIN_ID,text,kind="admin_daily",dedupe=f"admin-daily:{day}:{ADMIN_ID}",expires=int((now+timedelta(days=1)).timestamp()),
-               markup=buttons([[("📈 Зростання","growth:7")]]))
+               markup=buttons([[("📈 Зростання","growth:7"),("🏠 Події будинку","buildinglog:0")]]))
 
 async def growth_loop():
     while True:
@@ -1572,6 +1593,9 @@ async def callbacks(cb: CallbackQuery):
     data=cb.data or ""
     parts=data.split(":")
     action=parts[0]
+    if action=='buildinglog' and len(parts)==2 and parts[1].isdigit():
+        if cid==ADMIN_ID: return await show_building_events(cid,min(1000,int(parts[1])))
+        return
     if action=="growth" and len(parts)==2 and parts[1] in ("1","7","30"):
         if cid==ADMIN_ID: return await show_growth(cid,int(parts[1]))
         return
@@ -1761,7 +1785,7 @@ def time_entities(text):
     offset=0
     for line in text.splitlines(keepends=True):
         stripped=line.lstrip()
-        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ','🕒 Час виявлення:','🕒 Стан перевірено о ','🕒 Перевірено о ','🕒 Датчик став недоступним о ','🕒 Запланований час:','📅 Відключення за графіком:','📅 За графіком:','📅 Початок за графіком:','📅 За графіком відключення мало тривати до ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
+        allowed=stripped.startswith(('🔴','🟢','Початок:','Початок за графіком:','За графіком:','За графіком —','Очікуване відновлення:','Світло за графіком','Відновлення ','⏳','О ','Завтра о ','🕒 Час виявлення:','🕒 Розбіжність спостерігається з ','🕒 Стан перевірено о ','🕒 Перевірено о ','🕒 Датчик став недоступним о ','🕒 Запланований час:','📅 Відключення за графіком:','📅 Відновлення за графіком очікувалося о ','📅 За графіком:','📅 Початок за графіком:','📅 За графіком відключення мало тривати до ')) or bool(re.match(r'^\d{2}\.\d{2}\s+о\s',stripped))
         if any(word in stripped.lower() for word in ('оновився графік','з’явився графік','графік очікується')): allowed=False
         if allowed:
             for match in pattern.finditer(line):
@@ -1771,7 +1795,8 @@ def time_entities(text):
         offset+=len(line)
     first=text.split('\n',1)[0]
     titles=('🔴 За даними датчика, світло зникло','🟢 За даними датчика, світло відновилося','🟢 За даними датчика, світло є',
-            '🔴 Виявлено відключення поза графіком','⚠️ Перевірити наявність світла')
+            '🔴 Виявлено відключення поза графіком','🔴 Відновлення світла затримується','⚠️ Перевірити наявність світла',
+            '⚠️ Можлива затримка відновлення світла','⚠️ Можливе відключення поза графіком','⚠️ Можливе відключення світла')
     compact=first in titles or first.startswith(('🔴 Можливе відключення через ','🟢 Відновлення за графіком через '))
     if compact:
         length=len(first.encode('utf-16-le'))//2
