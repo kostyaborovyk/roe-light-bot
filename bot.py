@@ -25,6 +25,7 @@ from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, Teleg
 from aiogram.types import Message, CallbackQuery, ChatMemberUpdated, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeAllGroupChats, MessageEntity
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+from admin_users import RestrictedDelivery
 
 load_dotenv()
 TZ = ZoneInfo("Europe/Kyiv")
@@ -108,6 +109,8 @@ class Store:
           PRIMARY KEY(chat_id,thread_id));
         """)
         self.run("INSERT OR IGNORE INTO group_registry(chat_id,active,is_forum) SELECT chat_id,1-blocked,CASE WHEN thread_id IS NULL THEN 0 ELSE 1 END FROM group_subscriptions")
+        from admin_users import prepare
+        prepare(self)
         try:
             self.migrate(legacy)
             # Public Telegram names are not needed for notifications.
@@ -396,6 +399,8 @@ async def api_call(method, cid, **kwargs):
         spacing=3.1 if cid<0 else 1.05
         delay = max(0, .10-(time.monotonic()-last_delivery), spacing-(time.monotonic()-chat_delivery.get(cid,-100)))
         if delay: await asyncio.sleep(delay)
+        from admin_users import delivery_allowed
+        if db and not delivery_allowed(db,ADMIN_ID,cid,method,kwargs.get('text','')): raise RestrictedDelivery()
         if method in ('send_message','send_document') and quiet_hours(): kwargs['disable_notification']=True
         try: return await getattr(bot, method)(chat_id=cid, **kwargs)
         finally:
@@ -423,6 +428,8 @@ async def say(cid,text,markup=None):
         db.run("INSERT INTO ui_cards(chat_id,revision) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET revision=excluded.revision",(cid,revision))
         try:
             return await deliver_ui(cid,text,markup,revision)
+        except RestrictedDelivery:
+            return None
         except TelegramForbiddenError:
             db.mark_blocked(cid)
         except (TelegramRetryAfter,TelegramNetworkError,TelegramServerError) as exc:
@@ -892,6 +899,9 @@ def sensor_already_online(row):
     except (ImportError,OSError,ValueError,sqlite3.Error): return False
 
 def eligible(row):
+    if user_restricted(row['chat_id']) and row['kind']!='admin_warning':
+        text=json.loads(row['payload']).get('text','')
+        if row['kind']!='ui' or not text.startswith(('Ваш доступ до бота обмежено','Видалити всі ваші адреси','Ваші дані видалено')): return False
     if row['kind'] in ('sensor_test','building_sensor','group_sensor','sensor_review'):
         try:
             from xiaomi_sensor import delivery_allowed
@@ -964,6 +974,8 @@ async def deliver_once():
                     markup=reminder_keyboard(group_place(group),row['event_ts'])
                 if group['thread_id']: extra['message_thread_id']=group['thread_id']
             await api_call('send_message',row['chat_id'],text=text,reply_markup=markup,**extra)
+    except RestrictedDelivery:
+        db.run("UPDATE outbox SET status='cancelled' WHERE id=?",(row['id'],))
     except TelegramMigrateToChat as exc:
         migrate_group(row['chat_id'],exc.migrate_to_chat_id)
     except TelegramForbiddenError:
@@ -1271,7 +1283,7 @@ def queue_keyboard(prefix):
 
 def admin_keyboard():
     return buttons([[ ("🏠 Події будинку","buildinglog:0") ],[("📊 Статистика","admin:stats"),("🩺 Стан бота","admin:health")],
-      [("📈 Зростання","growth:1")],
+      [("📈 Зростання","growth:1"),("👤 Користувач за ID","admin:users")],
       [("📣 Розсилка","admin:broadcast"),("💾 Резервна копія","admin:backup")],
       [("✍️ Відгуки","admin:feedback"),("🔄 Перевірити сайт","admin:force")],
       [("⬅️ Головне меню","home")]])
@@ -1449,8 +1461,21 @@ async def broadcast_preview(cid,target,text):
     await say(cid,f"📣 Попередній перегляд\nАудиторія: {'усі активні підписники' if target=='all' else 'підчерга '+target}\nОдержувачів зараз: {count}\n\n{text}",
       buttons([[("✅ Надіслати",f"bcconfirm:{token}"),("❌ Скасувати",f"bccancel:{token}")]]))
 
+def user_restricted(cid):
+    from admin_users import restricted
+    return restricted(db,cid,ADMIN_ID)
+
+
+def admin_user_context():
+    from types import SimpleNamespace
+    return SimpleNamespace(db=db,ADMIN_ID=ADMIN_ID,say=say,buttons=buttons,admin_keyboard=admin_keyboard,now_ts=now_ts)
+
+
 async def admin_action(cid,action):
     if cid!=ADMIN_ID: return
+    if action=='users':
+        db.session(cid,'admin_user_lookup')
+        return await say(cid,'Введіть Telegram ID користувача. Наприклад: 1905945592.\nСкасувати: /cancel.',admin_keyboard())
     if action=="stats": await say(cid,stats_text(),admin_keyboard())
     elif action=="growthback": await say(cid,"Керування ботом",admin_keyboard())
     elif action=="health": await say(cid,health_text(),admin_keyboard())
@@ -1488,6 +1513,15 @@ async def admin_action(cid,action):
 @dp.message(F.text)
 @track_growth
 async def messages(message: Message):
+    actor=message.from_user.id if message.from_user else None
+    if user_restricted(actor):
+        private=message.chat.type=='private'
+        command=(message.text or '').split(maxsplit=1)[0].split('@',1)[0].lower() if message.text else ''
+        if not private or command!='/delete_me':
+            if private and now_ts()-int(db.get_meta(f'access-denied:{actor}','0'))>=60:
+                db.set_meta(f'access-denied:{actor}',now_ts())
+                await say(actor,'Ваш доступ до бота обмежено адміністратором. Видалити особисті дані: /delete_me.')
+            return
     if message.chat.type in ("group","supergroup"): return await group_message(message)
     if message.chat.type!="private": return
     cid=message.chat.id
@@ -1530,6 +1564,11 @@ async def messages(message: Message):
         elif command=="/delete_me":
             await say(cid,"Видалити всі ваші адреси, налаштування та повідомлення про світло?",
               buttons([[("Видалити мої дані","deleteconfirm"),("Скасувати","cancel")]]))
+        elif command=='/user' and cid==ADMIN_ID:
+            from admin_users import lookup
+            value=text.split(maxsplit=1)
+            if len(value)==2: await lookup(admin_user_context(),cid,value[1])
+            else: await admin_action(cid,'users')
         elif command in ("/admin","/stats","/force","/time","/backup","/bc"):
             if cid!=ADMIN_ID: return
             if command=="/admin": await say(cid,"Керування ботом",admin_keyboard())
@@ -1546,6 +1585,11 @@ async def messages(message: Message):
     state=db.session(cid)
     if not state: return await say(cid,"Оберіть дію в меню.",main_keyboard(cid))
     kind,data=state["kind"],state["payload"]
+    if kind=='admin_user_lookup':
+        if cid!=ADMIN_ID: return
+        from admin_users import lookup
+        db.clear_session(cid)
+        return await lookup(admin_user_context(),cid,text)
     if kind.startswith('address_'): return await address_input(message,state)
     if kind=='group_topic_link': return await save_private_topic_link(message,data)
     if kind in ("addname","rename"):
@@ -1574,6 +1618,10 @@ async def messages(message: Message):
 @dp.callback_query()
 @track_growth
 async def callbacks(cb: CallbackQuery):
+    if user_restricted(cb.from_user.id) and not (isinstance(cb.message,Message) and cb.message.chat.type=='private' and cb.message.chat.id==cb.from_user.id and cb.data=='deleteconfirm'):
+        with contextlib.suppress(TelegramBadRequest,TelegramNetworkError,TelegramRetryAfter):
+            await cb.answer('Ваш доступ до бота обмежено адміністратором.',show_alert=True)
+        return
     if isinstance(cb.message,Message) and cb.message.chat.type in ("group","supergroup"):
         return await group_callback(cb)
     if not isinstance(cb.message,Message) or cb.message.chat.type!="private" or cb.message.chat.id!=cb.from_user.id:
@@ -1593,6 +1641,9 @@ async def callbacks(cb: CallbackQuery):
     data=cb.data or ""
     parts=data.split(":")
     action=parts[0]
+    if action=='au':
+        from admin_users import callback
+        return await callback(admin_user_context(),cid,parts)
     if action=='buildinglog' and len(parts)==2 and parts[1].isdigit():
         if cid==ADMIN_ID: return await show_building_events(cid,min(1000,int(parts[1])))
         return
