@@ -163,8 +163,8 @@ def message(db, place, event, ts):
     location=f"🏠 Соборна, 285А · підчерга {place['sq']}"
     clock=datetime.fromtimestamp(event['at'],TZ).strftime('%H:%M')
     if event['kind']=='scheduled_online':
-        return (f'🟢 За даними датчика, світло є\n🕒 Стан перевірено о {clock}\n\n{location}\n\n'
-                f"📅 Відключення за графіком: {event['hours']}\n\nЯкщо світло зникне — надійде окреме сповіщення.")
+        return (f'🟢 За даними датчика, наразі відключення не застосовано\n🕒 Перевірено о {clock}\n\n{location}\n\n'
+                f"📅 Відключення за графіком: {event['hours']}\n\nЯкщо світло вимкнуть — повідомимо.")
     status=event.get('status')
     title=('🟢 За даними датчика, світло відновилося' if status=='online' else
            '🔴 За даними датчика, світло зникло')

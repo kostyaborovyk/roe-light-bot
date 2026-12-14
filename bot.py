@@ -678,6 +678,25 @@ def day_text(p,offset=0):
     return '\n\n'.join(blocks)
 
 
+def graph_comparison_lines(payload,previous,day):
+    if previous is None or day not in previous['days'] or day not in payload['days']: return None
+    before={'days':{day:previous['days'][day]}}
+    after={'days':{day:payload['days'][day]}}
+    if remaining_intervals(before)==remaining_intervals(after): return None
+    def hours(data):
+        return ', '.join(a+'–'+b for a,b in data['days'][day]) or 'відключень не заплановано'
+    def total(data):
+        return sum(b.timestamp()-a.timestamp() for a,b in intervals_for(data))
+    delta=total(after)-total(before)
+    def words(seconds):
+        minutes=int(abs(seconds)//60)
+        def plural(n,forms): return forms[0] if n%10==1 and n%100!=11 else forms[1] if n%10 in (2,3,4) and n%100 not in (12,13,14) else forms[2]
+        h,m=divmod(minutes,60)
+        return ' '.join(([f"{h} {plural(h,('годину','години','годин'))}"] if h else [])+([f"{m} {plural(m,('хвилину','хвилини','хвилин'))}"] if m else []))
+    summary=('Відключення скоротили на ' if delta<0 else 'Відключення подовжили на ')+words(delta)+'.' if delta else 'Загальна тривалість відключень не змінилася.'
+    return [day_lines(payload,day)[0],f'Було: {hours(before)}',f'Тепер: {hours(after)}','',summary]
+
+
 def full_graph(p,payload,marker,new_day=False,previous=None):
     now=local_time()
     today=now.date()
@@ -698,8 +717,13 @@ def full_graph(p,payload,marker,new_day=False,previous=None):
     elif previous is not None and not any(datetime.strptime(d,'%d.%m.%Y').date()>=today for d in previous['days']): heading='📅 З’явився графік'
     else: heading='🔄 Оновився графік'
     if not new_day and previous is not None: heading=graph_update_heading(payload,previous,days)
+    comparisons={d:graph_comparison_lines(payload,previous,d) for d in days} if not new_day else {}
+    if any(comparisons.values()): heading='📅 Графік відключень змінився'
     blocks=[heading+'\n'+place_heading(p)]
     for day in days:
+        if comparisons.get(day):
+            blocks.append('\n'.join(comparisons[day]))
+            continue
         lines=day_lines(payload,day)
         if payload['days'].get(day):
             start,end=clock_dt(day,'00:00'),clock_dt(day,'24:00')
@@ -1844,8 +1868,15 @@ def time_entities(text):
                 length=len(match.group().encode('utf-16-le'))//2
                 entities.append(MessageEntity(type='bold',offset=start,length=length))
         offset+=len(line)
+    for match in re.finditer(r'(?m)^(Було|Тепер): (.+)$',text):
+        start=len(text[:match.start(2)].encode('utf-16-le'))//2
+        length=len(match[2].encode('utf-16-le'))//2
+        entities.append(MessageEntity(type='strikethrough' if match[1]=='Було' else 'bold',offset=start,length=length))
+    for match in re.finditer(r'(?m)^Відключення (?:скоротили|подовжили) на (.+)\.$',text):
+        entities.append(MessageEntity(type='bold',offset=len(text[:match.start(1)].encode('utf-16-le'))//2,
+                                      length=len(match[1].encode('utf-16-le'))//2))
     first=text.split('\n',1)[0]
-    titles=('🔴 За даними датчика, світло зникло','🟢 За даними датчика, світло відновилося','🟢 За даними датчика, світло є',
+    titles=('📅 Графік відключень змінився','🟢 За даними датчика, наразі відключення не застосовано','🔴 За даними датчика, світло зникло','🟢 За даними датчика, світло відновилося','🟢 За даними датчика, світло є',
             '🔴 Виявлено відключення поза графіком','🔴 Відновлення світла затримується','⚠️ Перевірити наявність світла',
             '⚠️ Можлива затримка відновлення світла','⚠️ Можливе відключення поза графіком','⚠️ Можливе відключення світла')
     compact=first in titles or first.startswith(('🔴 Можливе відключення через ','🟢 Відновлення за графіком через '))
