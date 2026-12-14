@@ -389,10 +389,11 @@ def confirm_review(db,admin,directory,cid,token,choice,ts):
                     or not 0<=ts-state.get('last_checked',0)<=150):
                 return 'Стан датчика змінився або перевірка недоступна. Необхідна свіжа перевірка.'
             from sensor_incidents import confirm
-            confirm(db,place,key,state,request,choice,ts)
+            accepted=confirm(db,place,key,state,request,choice,ts)
             state['review']=None
             db.conn.execute('UPDATE sensor_tests SET payload=? WHERE key=?',(json.dumps(state,separators=(',',':')),key))
             db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_review' AND status='pending'")
+        if not accepted: return 'Про це відключення вже повідомлено. Повторного сповіщення не буде.'
         return 'Підтверджено. Сповіщення поставлено в чергу.' if choice=='off' else 'Збережено. Мешканцям нічого не надсилатиметься.'
     except (OSError,ValueError,KeyError,TypeError,sqlite3.Error): return 'Не вдалося перевірити запит. Спробувати пізніше.'
 

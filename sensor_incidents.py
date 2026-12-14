@@ -95,7 +95,7 @@ def new_incident(db,key,state,event,ts,graph,adopt=False):
     kind={'off':'planned','on':'outside','unknown':'unknown'}[graph['phase']]
     inc={'id':secrets.token_hex(12),'started':event.get('at',ts),'kind':kind,'decision':'pending',
          'announced':bool(state.get('public_off')) if adopt else False,'asked':False,
-         'graph':graph['snapshot'],'phase':graph['phase'],'phase_end':graph['end'],
+         'graph':graph['snapshot'],'phase':graph['phase'],'phase_end':graph['end'],'planned_end':graph['end'],
          'samples':0,'since':None,'last_sample':None,'mismatch_kind':None,'notice_sent':False}
     if adopt and inc['announced']: inc['decision']='planned'
     if adopt and 'review' in state and state['review'] is None and state.get('public_off') is False:
@@ -150,6 +150,40 @@ def scheduled_online(db,place,key,previous,state,raw,ts,graph,poll):
     log(db,key,None,'schedule_online_notice',ts,{'phase':'off','graph':graph['snapshot'],'period_start':start})
 
 
+def known_outage_end(inc):
+    """Keep the last known deadline even if the website temporarily loses its plan."""
+    if inc.get('planned_end'): return inc['planned_end']
+    if inc.get('phase')=='off' and inc.get('phase_end'): return inc['phase_end']
+    # Upgrade an incident opened before planned_end was stored, using its snapshot.
+    try:
+        for day,ranges in inc.get('graph',{}).get('days',{}).items():
+            date=datetime.strptime(day,'%d.%m.%Y').replace(tzinfo=TZ)
+            for left,right in ranges:
+                def clock(value):
+                    h,m=map(int,value.split(':'))
+                    return date+timedelta(hours=h,minutes=m)
+                a,b=clock(left),clock(right)
+                if right=='23:59': b+=timedelta(minutes=1)
+                if b<a: b+=timedelta(days=1)
+                if a.timestamp()<=inc['started']<b.timestamp(): return int(b.timestamp())
+    except (ValueError,TypeError,KeyError,AttributeError): pass
+    return None
+
+
+def review_needed(inc,graph,ts):
+    if not inc.get('announced'): return True
+    end=known_outage_end(inc)
+    return bool(graph['phase']=='on' and end and ts>=end and not inc.get('notice_sent'))
+
+
+def discard_review(db,state,inc):
+    request=state.get('review')
+    if request:
+        db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_review' AND status='pending' AND json_extract(payload,'$.review_token')=?",(request['token'],))
+    state['review']=None
+    inc.update(samples=0,since=None,last_sample=None,mismatch_active=False,reset_wait=True,asked=False)
+
+
 def process(db,place,key,previous,state,event,raw,ts,poll=60):
     """Called on every poll, not just on edges: restoration deadlines also matter."""
     day=datetime.fromtimestamp(ts,TZ).date().isoformat()
@@ -195,13 +229,21 @@ def process(db,place,key,previous,state,event,raw,ts,poll=60):
         state.update(incident=None,public_off=False,public_uncertain=False,review=None)
         return
     if not inc or state.get('stable')!='offline': return
+    inc['planned_end']=graph['end'] if graph['phase']=='off' else known_outage_end(inc)
+    if inc.get('announced') and not review_needed(inc,graph,ts):
+        # Loss of the schedule is not a second power outage. Invalidate even an
+        # already displayed review from older versions, but keep restoration logic.
+        discard_review(db,state,inc)
+        inc.update(phase=graph['phase'],phase_end=graph['end'])
+        save_incident(db,key,inc)
+        return
     # Explicit admin decisions last for the whole offline episode.
     if inc['decision'] in ('on','skip'):
         save_incident(db,key,inc)
         return
     mismatch=graph['phase']!='off'
     if mismatch and not inc.get('mismatch_active'):
-        boundary=inc.get('phase_end') if inc.get('phase')=='off' else (graph.get('last_end') if inc['kind']=='planned' else None)
+        boundary=known_outage_end(inc) or (graph.get('last_end') if inc['kind']=='planned' else None)
         delayed=bool(graph['phase']=='on' and boundary and boundary<=ts)
         since=boundary if boundary and boundary<=ts and ts-boundary<=poll*3 else (inc['started'] if changed else ts)
         inc.update(mismatch_at=since,mismatch_active=True,mismatch_kind='delayed' if delayed else inc['kind'],
@@ -235,6 +277,11 @@ def confirm(db,place,key,state,request,choice,ts):
     if not inc:
         inc=new_incident(db,key,state,request['event'],ts,graph_state(db,place['sq'],ts),adopt=True)
         state['incident']=inc
+    graph=graph_state(db,place['sq'],ts)
+    if not review_needed(inc,graph,ts):
+        discard_review(db,state,inc)
+        save_incident(db,key,inc)
+        return False
     if choice=='off':
         publish(db,place,key,state,inc,request['event'],ts,'manual')
     else:
@@ -242,6 +289,7 @@ def confirm(db,place,key,state,request,choice,ts):
         state.update(public_off=inc['announced'],review=None)
         log(db,key,inc,'manual_'+choice,ts)
     save_incident(db,key,inc)
+    return True
 
 
 def available(db):
