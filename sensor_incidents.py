@@ -41,18 +41,7 @@ def graph_state(db,sq,ts,checked_ts=None):
     if not fetched or not 0<=(ts if checked_ts is None else checked_ts)-fetched<=900: return answer
     now=datetime.fromtimestamp(ts,TZ)
     try:
-        intervals=[]
-        for day,ranges in snapshot['days'].items():
-            start=datetime.strptime(day,'%d.%m.%Y').replace(tzinfo=TZ)
-            for a,b in ranges:
-                def clock(value):
-                    h,m=map(int,value.split(':'))
-                    if not 0<=h<=24 or not 0<=m<60 or h==24 and m: raise ValueError('clock')
-                    return start+timedelta(hours=h,minutes=m)
-                left,right=clock(a),clock(b)
-                if b=='23:59': right+=timedelta(minutes=1)
-                if right<left: right+=timedelta(days=1)
-                intervals.append((int(left.timestamp()),int(right.timestamp())))
+        intervals=[(int(a.timestamp()),int(b.timestamp())) for a,b in sensor.schedule_intervals(snapshot)]
         active=next(((a,b) for a,b in intervals if a<=ts<b),None)
         if active: answer.update(phase='off',start=active[0],end=active[1])
         elif now.strftime('%d.%m.%Y') in snapshot['days']:
@@ -143,11 +132,11 @@ def scheduled_online(db,place,key,previous,state,raw,ts,graph,poll):
     marker=f'schedule-online:{key}:{start}'
     if db.one('SELECT value FROM meta WHERE key=?',(marker,)): return
     # A restoration already announced in this interval supplies the same information.
-    restored=db.one("SELECT id FROM building_journal WHERE sensor_key=? AND kind='restored_notice' AND at>=? AND at<? LIMIT 1",(key,start,end))
+    restored=db.one("SELECT id FROM building_journal WHERE sensor_key=? AND kind IN ('restored_notice','schedule_online_notice') AND at>=? AND at<? LIMIT 1",(key,start,end))
     db.conn.execute('INSERT OR IGNORE INTO meta VALUES(?,?)',(marker,str(end)))
     db.conn.execute("DELETE FROM meta WHERE key LIKE 'schedule-online:%' AND CAST(value AS INTEGER)<?",(ts-90*86400,))
     if restored: return
-    hours=datetime.fromtimestamp(start,TZ).strftime('%H:%M')+'–'+('24:00' if datetime.fromtimestamp(end,TZ).date()>datetime.fromtimestamp(start,TZ).date() else datetime.fromtimestamp(end,TZ).strftime('%H:%M'))
+    hours=sensor.interval_hours(datetime.fromtimestamp(start,TZ),datetime.fromtimestamp(end,TZ))
     sensor.fanout(db,place,key,{'kind':'scheduled_online','status':'online','at':ts,'sequence':state['sequence'],
         'delivery_key':f'schedule-online:{start}','schedule_period':{'start':start,'end':end},'hours':hours},ts)
     log(db,key,None,'schedule_online_notice',ts,{'phase':'off','graph':graph['snapshot'],'period_start':start})
@@ -159,16 +148,8 @@ def known_outage_end(inc):
     if inc.get('phase')=='off' and inc.get('phase_end'): return inc['phase_end']
     # Upgrade an incident opened before planned_end was stored, using its snapshot.
     try:
-        for day,ranges in inc.get('graph',{}).get('days',{}).items():
-            date=datetime.strptime(day,'%d.%m.%Y').replace(tzinfo=TZ)
-            for left,right in ranges:
-                def clock(value):
-                    h,m=map(int,value.split(':'))
-                    return date+timedelta(hours=h,minutes=m)
-                a,b=clock(left),clock(right)
-                if right=='23:59': b+=timedelta(minutes=1)
-                if b<a: b+=timedelta(days=1)
-                if a.timestamp()<=inc['started']<b.timestamp(): return int(b.timestamp())
+        for a,b in sensor.schedule_intervals(inc.get('graph',{})):
+            if a.timestamp()<=inc['started']<b.timestamp(): return int(b.timestamp())
     except (ValueError,TypeError,KeyError,AttributeError): pass
     return None
 

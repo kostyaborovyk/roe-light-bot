@@ -129,6 +129,35 @@ def observe(previous, raw, ts, poll=60):
     return state, event
 
 
+def schedule_intervals(payload):
+    """Use the same continuous periods as the bot's reminder scheduler."""
+    intervals = []
+    for day, ranges in payload.get('days', {}).items():
+        midnight = datetime.strptime(day, '%d.%m.%Y').replace(tzinfo=TZ)
+        for start, end in ranges:
+            def clock(value):
+                h, minute = map(int, value.split(':'))
+                if not 0 <= h <= 24 or not 0 <= minute < 60 or (h == 24 and minute):
+                    raise ValueError('Invalid time')
+                return midnight + timedelta(hours=h, minutes=minute)
+            a, b = clock(start), clock(end)
+            if end == '23:59': b += timedelta(minutes=1)
+            if b < a: b += timedelta(days=1)
+            if b > a: intervals.append((a, b))
+    merged = []
+    for a, b in sorted(intervals):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(b, merged[-1][1]))
+        else:
+            merged.append((a, b))
+    return merged
+
+
+def interval_hours(start, end):
+    last = '24:00' if end.date() > start.date() and end.hour == end.minute == 0 else end.strftime('%H:%M')
+    return start.strftime('%H:%M') + '–' + last
+
+
 def schedule_note(db, sq, ts, checked_ts=None):
     payload, fetched = db.schedule(sq)
     if not fetched or not 0 <= (ts if checked_ts is None else checked_ts) - fetched <= 900:
@@ -137,21 +166,9 @@ def schedule_note(db, sq, ts, checked_ts=None):
     days = payload.get('days', {})
     day = now.strftime('%d.%m.%Y')
     try:
-        for date, ranges in days.items():
-            midnight = datetime.strptime(date, '%d.%m.%Y').replace(tzinfo=TZ)
-            for start, end in ranges:
-                def clock(value):
-                    h, m = map(int, value.split(':'))
-                    if not 0 <= h <= 24 or not 0 <= m < 60 or h == 24 and m:
-                        raise ValueError('Invalid time')
-                    return midnight + timedelta(hours=h, minutes=m)
-                a, b = clock(start), clock(end)
-                if end == '23:59':
-                    b += timedelta(minutes=1)
-                if b < a:
-                    b += timedelta(days=1)
-                if a <= now < b:
-                    return f'За графіком: відключення {start}–{end}.'
+        for a, b in schedule_intervals(payload):
+            if a <= now < b:
+                return f'За графіком: відключення {interval_hours(a, b)}.'
         if day in days:
             return 'За графіком: зараз має бути світло.'
         return 'За графіком: дані на сьогодні ще очікуються.'
