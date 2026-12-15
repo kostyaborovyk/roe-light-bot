@@ -189,13 +189,17 @@ def message(db, place, event, ts):
         from sensor_incidents import ADVICE
         delayed=event.get('mismatch_kind')=='delayed'
         title='⚠️ Можлива затримка відновлення світла' if delayed else '⚠️ Можливе відключення поза графіком' if event.get('phase')=='on' else '⚠️ Можливе відключення світла'
+        if delayed:
+            if event.get('expected_end'):
+                end=datetime.fromtimestamp(event['expected_end'],TZ).strftime('%H:%M')
+                note=f'📅 Відновлення за графіком очікувалося о {end}.'
+            else:
+                note='📅 Відключення за графіком мало завершитися.'
+            return (f'{title}\n🕒 За даними датчика, світла ще немає\n\n{location}\n\n{note}\n\n'
+                    'Причина затримки та час відновлення поки невідомі. Перевірте наявність електроенергії у своїй квартирі.')
         since=datetime.fromtimestamp(event['mismatch_since'],TZ).strftime('%H:%M')
         clock_line=f'🕒 Розбіжність спостерігається з {since}'
-        if delayed and event.get('expected_end'):
-            end=datetime.fromtimestamp(event['expected_end'],TZ).strftime('%H:%M')
-            note=f'📅 Відновлення за графіком очікувалося о {end}.\nДатчик залишається недоступним понад 10 хвилин.'
-        else:
-            note=('📅 За графіком зараз має бути світло.' if event.get('phase')=='on' else '📅 Актуальний графік недоступний.')+'\nДатчик залишається недоступним понад 10 хвилин.'
+        note=('📅 За графіком зараз має бути світло.' if event.get('phase')=='on' else '📅 Актуальний графік недоступний.')+'\nДатчик залишається недоступним понад 10 хвилин.'
         return f'{title}\n{clock_line}\n\n{location}\n\n{note}\n\n{ADVICE}'
     if event.get('delayed'):
         title='🔴 Відновлення світла затримується'
