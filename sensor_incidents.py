@@ -96,7 +96,7 @@ def new_incident(db,key,state,event,ts,graph,adopt=False):
     inc={'id':secrets.token_hex(12),'started':event.get('at',ts),'kind':kind,'decision':'pending',
          'announced':bool(state.get('public_off')) if adopt else False,'asked':False,
          'graph':graph['snapshot'],'phase':graph['phase'],'phase_end':graph['end'],'planned_end':graph['end'],
-         'samples':0,'since':None,'last_sample':None,'mismatch_kind':None,'notice_sent':False}
+         'samples':0,'since':None,'last_sample':None,'mismatch_kind':None,'notice_sent':False,'delayed_notice_end':None}
     if adopt and inc['announced']: inc['decision']='planned'
     if adopt and 'review' in state and state['review'] is None and state.get('public_off') is False:
         # Older releases did not retain which dismissal button was pressed.
@@ -108,8 +108,10 @@ def new_incident(db,key,state,event,ts,graph,adopt=False):
 
 
 def publish(db,place,key,state,inc,event,ts,mode):
+    delayed=inc.get('mismatch_kind')=='delayed' and inc.get('expected_end')
+    delivery_key=f"{inc['id']}:{mode}"+(f':delayed:{delayed}' if delayed else '')
     event={**event,'kind':'offline','status':'offline','sequence':state['sequence'],'incident_id':inc['id'],
-           'delivery_key':f"{inc['id']}:{mode}"}
+           'delivery_key':delivery_key}
     if mode=='auto':
         event.update(possible=True,mismatch_kind=inc['mismatch_kind'],mismatch_since=inc['mismatch_at'],
                      expected_end=inc.get('expected_end'),phase=inc.get('mismatch_phase'))
@@ -117,10 +119,11 @@ def publish(db,place,key,state,inc,event,ts,mode):
         event.update(delayed=True,expected_end=inc.get('expected_end'))
     sensor.fanout(db,place,key,event,ts)
     inc.update(announced=True,notice_sent=mode!='planned',decision=mode)
+    if delayed: inc['delayed_notice_end']=delayed
     state.update(public_off=True,public_uncertain=mode=='auto',review=None)
     db.conn.execute("UPDATE outbox SET status='cancelled' WHERE kind='sensor_review' AND status='pending'")
     log(db,key,inc,{'auto':'auto_notice','manual':'manual_off','planned':'planned_notice'}[mode],ts,
-        {'phase':inc.get('mismatch_phase',inc['phase']),'since':inc.get('mismatch_at')})
+        {'phase':inc.get('mismatch_phase',inc['phase']),'since':inc.get('mismatch_at'),'expected_end':inc.get('expected_end')})
 
 
 def scheduled_online(db,place,key,previous,state,raw,ts,graph,poll):
@@ -170,10 +173,16 @@ def known_outage_end(inc):
     return None
 
 
+def delay_announced(inc,end):
+    if 'delayed_notice_end' in inc: return inc['delayed_notice_end']==end
+    # Preserve already delivered delay warnings from releases before stage separation.
+    return bool(inc.get('notice_sent') and inc.get('mismatch_kind')=='delayed' and inc.get('expected_end')==end)
+
+
 def review_needed(inc,graph,ts):
     if not inc.get('announced'): return True
     end=known_outage_end(inc)
-    return bool(graph['phase']=='on' and end and ts>=end and not inc.get('notice_sent'))
+    return bool(graph['phase']=='on' and end and ts>=end and not delay_announced(inc,end))
 
 
 def discard_review(db,state,inc):
@@ -229,6 +238,8 @@ def process(db,place,key,previous,state,event,raw,ts,poll=60):
         state.update(incident=None,public_off=False,public_uncertain=False,review=None)
         return
     if not inc or state.get('stable')!='offline': return
+    if 'delayed_notice_end' not in inc:
+        inc['delayed_notice_end']=inc.get('expected_end') if inc.get('notice_sent') and inc.get('mismatch_kind')=='delayed' else None
     inc['planned_end']=graph['end'] if graph['phase']=='off' else known_outage_end(inc)
     if inc.get('announced') and not review_needed(inc,graph,ts):
         # Loss of the schedule is not a second power outage. Invalidate even an
@@ -241,6 +252,12 @@ def process(db,place,key,previous,state,event,raw,ts,poll=60):
     if inc['decision'] in ('on','skip'):
         save_incident(db,key,inc)
         return
+    boundary=known_outage_end(inc)
+    delay_now=bool(graph['phase']=='on' and boundary and boundary<=ts)
+    if delay_now and (inc.get('mismatch_kind')!='delayed' or inc.get('expected_end')!=boundary):
+        # The restoration deadline is a separate stage, even when the initial
+        # outage was already confirmed manually or announced automatically.
+        discard_review(db,state,inc)
     mismatch=graph['phase']!='off'
     if mismatch and not inc.get('mismatch_active'):
         boundary=known_outage_end(inc) or (graph.get('last_end') if inc['kind']=='planned' else None)
@@ -250,7 +267,7 @@ def process(db,place,key,previous,state,event,raw,ts,poll=60):
                    mismatch_phase=graph['phase'],expected_end=boundary if delayed else None)
         log(db,key,inc,'mismatch_started',ts,{'since':since,'phase':graph['phase'],'kind':inc['mismatch_kind'],'graph':graph['snapshot']})
     healthy=(raw=='offline' and state.get('candidate') is None and not state.get('errors') and not state.get('uncertain'))
-    if mismatch and not inc.get('notice_sent'):
+    if mismatch and (not inc.get('notice_sent') or delay_now and not delay_announced(inc,boundary)):
         event_for_review={'kind':'offline','status':'offline','at':inc['started'],
             'outside':graph['phase']=='on','schedule_note':sensor.schedule_note(db,place['sq'],inc['started'],checked_ts=ts)}
         if healthy and not inc['asked']: ask(db,place,key,state,inc,event_for_review,ts,graph['phase'])
@@ -278,7 +295,8 @@ def confirm(db,place,key,state,request,choice,ts):
         inc=new_incident(db,key,state,request['event'],ts,graph_state(db,place['sq'],ts),adopt=True)
         state['incident']=inc
     graph=graph_state(db,place['sq'],ts)
-    if not review_needed(inc,graph,ts):
+    if not review_needed(inc,graph,ts) or (inc.get('announced') and
+            (inc.get('mismatch_kind')!='delayed' or inc.get('expected_end')!=known_outage_end(inc))):
         discard_review(db,state,inc)
         save_incident(db,key,inc)
         return False
